@@ -275,7 +275,8 @@ class CephClusterConnection:
         Returns:
             Union[Dict, str]: The decoded JSON data or raw string if not valid JSON
         """
-        data = self.sync_ioctl.read(object_name).decode("utf-8")
+        size, _ = self.sync_ioctl.stat(object_name)
+        data = self.sync_ioctl.read(object_name, size).decode("utf-8")
         try:
             return json.loads(data)
         except json.JSONDecodeError:
