@@ -32,7 +32,7 @@
 # The instance (version id) and the object name are taken from the RADOS object
 # name: a version head is named "<bucket marker>__:<instance>_<object name>".
 #
-# rgw-gap-list 5.9 and later no longer record delete marker heads as gaps, and
+# rgw-gap-list 5.8.1 and later no longer record delete marker heads as gaps, and
 # '-x' drops those recorded by earlier versions, so this script is only needed
 # for results of earlier versions read with '-g'.
 #

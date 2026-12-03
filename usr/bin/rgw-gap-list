@@ -3,10 +3,10 @@
 """
 By: Michael J. Kidd (linuxkidd)
 Last Revision: 2026-12-03
-Version: 5.9
+Version: 5.8.1
 
 ## Major version change log
-v5.9: False gap fixes:
+v5.8.1: False gap fixes:
       - The head of an object whose name starts with '_' is stored by RGW under
         the RADOS locator '<marker>_<name>'; it is now stat'd with it ( scan,
         '-x' ).  Without it the stat looked in the wrong placement group, and
