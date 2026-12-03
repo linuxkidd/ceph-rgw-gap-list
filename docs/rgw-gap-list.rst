@@ -75,8 +75,9 @@ Options
 
 .. option:: -g, --gaps
 
-   Dump the gap results from RADOS object contents. All other options are 
-   ignore ( except -j ).
+   Dump the gap and short head results from RADOS object contents. All other
+   options are ignore ( except -j ).  Short heads are listed as
+   ``s3://<bucket>/<object> SHORT HEAD <head> <size> < <tail> <size>``.
 
 .. option:: -i INFLIGHT, --inflight INFLIGHT
 
@@ -105,7 +106,8 @@ Options
 
 .. option:: --promexport
 
-   Prometheus Export: gap counts per bucket and kind, bucket scan states, last
+   Prometheus Export: gap counts per bucket and kind, short heads per bucket
+   ( ``rgw_gap_short_head_objects`` ), bucket scan states, last
    completion time, and active hosts / processes.  All other processing and
    output options are ignored if this flag is specified.
 
@@ -138,7 +140,27 @@ Options
    Used to verify the results from a prior run. Objects that now exist are
    dropped from the output; objects that could not be checked (RADOS errors
    other than "not found") stay listed and are counted in a warning
-   (``verify_errors`` in JSON output).
+   (``verify_errors`` in JSON output).  Short heads are stat'd again: those now
+   complete or gone are dropped ( ``short_heads_fixed`` in JSON output ).
+
+Short heads
+===========
+
+With ``rgw_max_chunk_size`` larger than ``rgw_get_obj_max_req_size``, an S3
+CopyObject ( or rename ) of a single-part object copies only the first
+``rgw_get_obj_max_req_size`` bytes of the head RADOS object, while the tail
+RADOS objects are shared with the source and keep their full size.  During the
+scan, a single-part object whose head is smaller than its largest tail is
+recorded as a short head ( assuming ``rgw_obj_stripe_size`` equals
+``rgw_max_chunk_size`` ).  The check uses the sizes from the scan's own stats.
+Objects with a missing or failed stat are counted as unchecked ( ``-r`` ).
+Each version in a versioned bucket is checked on its own, and is reported as
+``<object>[<version id>]``.
+
+Confirm them against the RGW manifest, and find an intact source to restore
+from, with ``rgw-short-head-verify``::
+
+         $ rgw-gap-list -g -j | rgw-short-head-verify
 
 Multi-process operation
 =======================
