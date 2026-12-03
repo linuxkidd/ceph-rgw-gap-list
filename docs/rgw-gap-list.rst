@@ -82,9 +82,9 @@ Options
 
 .. option:: -g, --gaps
 
-   Dump the gap and short head results from RADOS object contents. All other
-   options are ignore ( except -j ).  Short heads are listed as
-   ``s3://<bucket>/<object> SHORT HEAD <head> <size> < <tail> <size>``.
+   Dump the gap and repeated data results from RADOS object contents. All
+   other options are ignore ( except -j ).  Repeated data is listed as
+   ``s3://<bucket>/<object> REPEATED DATA <head> <size> period <period>``.
 
 .. option:: -i INFLIGHT, --inflight INFLIGHT
 
@@ -113,9 +113,9 @@ Options
 
 .. option:: --promexport
 
-   Prometheus Export: gap counts per bucket and kind, short heads per bucket
-   ( ``rgw_gap_short_head_objects`` ) and the outcomes of their last check
-   ( ``rgw_gap_short_head_checks`` ), bucket scan states, last
+   Prometheus Export: gap counts per bucket and kind, repeated data objects
+   per bucket ( ``rgw_gap_repeated_data_objects`` ) and the outcomes of their
+   last check ( ``rgw_gap_repeated_data_checks`` ), bucket scan states, last
    completion time, and active hosts / processes.  All other processing and
    output options are ignored if this flag is specified.
 
@@ -148,86 +148,100 @@ Options
    Used to verify the results from a prior run. Objects that now exist are
    dropped from the output; objects that could not be checked (RADOS errors
    other than "not found") stay listed and are counted in a warning
-   (``verify_errors`` in JSON output).  Short heads are stat'd again: those now
-   complete or gone are dropped ( ``short_heads_fixed`` in JSON output ).
+   (``verify_errors`` in JSON output).  Repeated data is checked again: objects
+   whose data now matches their ETag, or that are gone, are dropped
+   ( ``repeated_data_fixed`` in JSON output ).
+
+.. option:: --check-repeat
+
+   While scanning, also check the data of each single-part object whose head
+   is larger than the repeat period for repeated data ( see `Repeated data`_ ).
+   Reads 64 KiB twice per such object, and the whole object only when those
+   match.
+
+.. option:: --rgw_get_obj_max_req_size SIZE
+
+   With --check-repeat: the repeat period, the ``rgw_get_obj_max_req_size``
+   the damaged copies were made with ( K / M / G suffixes accepted ).
+   Default: 4M.  Give it if the cluster's value has since been changed, e.g.
+   as a workaround.
 
 .. option:: --source-search
 
-   With -x: confirm each short head against the RGW manifest, search the
-   bucket holding its tails for an intact source, and plan its repair.  A dry
-   run: nothing is written.  Each tail bucket is listed once
-   ( ``bucket radoslist`` ).  See `Short heads`_.
+   With -x: confirm each repeated data object against its manifest and ETag,
+   search its bucket for an intact source ( the same ETag and size, its data
+   matching the ETag ), and plan its repair.  A dry run: nothing is written.
+   Each bucket is listed once ( ``bi list`` ).  See `Repeated data`_.
 
 .. option:: --repair
 
-   With -x: as --source-search, then repair the READY short heads at the RADOS
-   level ( see `Short heads`_ ).  While scanning: repair the short heads the
-   scan finds, on a separate thread; this also requires
+   With -x: as --source-search, then repair the READY objects at the RADOS
+   level ( see `Repeated data`_ ).  While scanning: repair what --check-repeat
+   finds, on a separate thread; this also requires
    --yes-i-really-really-mean-it.
 
-.. option:: --verify-md5
+.. option:: --source-bucket BUCKET
 
-   With --repair: read whole objects from RADOS and check their MD5 against the
-   ETag, the source before writing and the repaired object after
-   ( single-part, uncompressed, unencrypted objects ).
+   With -x --repair and a single bucket in -b: also search this bucket for
+   sources ( e.g. the bucket the damaged objects were copied from ).
 
 .. option:: --yes-i-really-really-mean-it
 
-   Confirm --repair while scanning: short heads are repaired without review.
+   Confirm --repair while scanning: repeated data is repaired without review.
 
-Short heads
-===========
+Repeated data
+=============
 
-With ``rgw_max_chunk_size`` larger than ``rgw_get_obj_max_req_size``, an S3
-CopyObject ( or rename ) of a single-part object copies only the first
-``rgw_get_obj_max_req_size`` bytes of the head RADOS object, while the tail
-RADOS objects are shared with the source and keep their full size.  During the
-scan, a single-part object whose head is smaller than its largest tail is
-recorded as a short head ( assuming ``rgw_obj_stripe_size`` equals
-``rgw_max_chunk_size`` ).  The check uses the sizes from the scan's own stats.
-This bug is present only in some Ceph versions: check the RGW version the
-cluster runs, and has run in the past, against the Ceph release notes and
-tracker.  On unaffected versions the check simply finds no short heads, unless
-the same damage came from another cause.
+On some Ceph versions an S3 CopyObject writes a damaged copy: from
+``rgw_get_obj_max_req_size`` bytes on ( the period, 4 MiB by default ), its
+data repeats its first period bytes over and over, while it keeps the source's
+size and ETag.  It was seen on Ceph 20.2.1 with ``rgw_max_chunk_size`` 16M and
+``rgw_get_obj_max_req_size`` 4M, for single-part objects of more than 4 MiB
+and up to 16 MiB.  Check the RGW versions the cluster runs, and has run,
+against the Ceph release notes and tracker.
 
-Objects with a missing or failed stat are counted as unchecked ( ``-r`` ).
-Each version in a versioned bucket is checked on its own, and is reported as
-``<object>[<version id>]``.
+With --check-repeat, each single-part object whose head is larger than the
+period has 64 KiB read at offset 0 and at the period; only if those match is
+the whole object read.  It is recorded when every period of its head repeats
+the first and the MD5 of its data differs from its ETag ( data that repeats by
+itself, such as zeros, matches its ETag ).  Compressed and encrypted objects
+can't be checked from RADOS.  Objects that could not be read are counted as
+unchecked ( ``-r`` ).  Each version in a versioned bucket is checked on its
+own, and is reported as ``<object>[<version id>]``.
 
-Confirm them against the RGW manifest, find an intact source and plan their
-repair ( a dry run ) with ``-x --source-search``; repair them with
-``-x --repair``::
+Confirm them, find an intact source and plan their repair ( a dry run ) with
+``-x --source-search``; repair them with ``-x --repair``::
 
          $ rgw-gap-list -x --source-search
-         $ rgw-gap-list -x --repair --verify-md5
+         $ rgw-gap-list -x --repair
+         $ rgw-gap-list -x --repair -b dst-bucket --source-bucket src-bucket
 
-A copy's head holds the same stored bytes as its source's head, so a short
-head with an INTACT source ( another object sharing its tails, with a complete
-head ) is repaired by writing the first ``expected_head_size`` bytes of the
-source's head over the damaged head's data.  The head's xattrs ( manifest,
-ETag, ACL, metadata ) are kept; the tails, their refcounts and the bucket index
-are not touched.  A short head is NOT REPAIRABLE when no intact source has the
-same data ( ETag, size and manifest layout ), when its manifest itself records
-the short head size ( re-copy the object through RGW ), or when it is
-encrypted.  Before writing, the damaged head is read again and must be
-unchanged; the write is guarded by the head's RADOS object version, so an
-object RGW rewrites meanwhile is never overwritten ( FAILED ), and the head is
-read back afterwards ( REPAIRED ).  Each repair is logged at WARNING.  In a
-multisite configuration a RADOS write is not logged for sync: check each zone
-on its own.
+A source is an object in the same bucket ( or in --source-bucket ) with the
+same ETag and size whose data matches the ETag ( INTACT ); DAMAGED means only
+other damaged copies were found, NOT FOUND none ( as for a copy made onto
+itself ).  A warning is logged when the object's bucket holds no intact
+source.  The repair writes the source's first head-size bytes over the damaged
+head's data.  The head's xattrs ( manifest, ETag, ACL, metadata ) are kept;
+any tails and the bucket index are not touched.  Before writing, the source is
+read again and must match the ETag, and the damaged head must be unchanged;
+the write is guarded by the head's RADOS object version, so an object RGW
+rewrites meanwhile is never overwritten ( FAILED ).  Afterwards the head is
+read back and the whole object's MD5 checked against its ETag ( REPAIRED ).
+Each repair is logged at WARNING.  In a multisite configuration a RADOS write
+is not logged for sync: check each zone on its own.
 
-Each check is printed under its short head and stored with the bucket's
-results: ``-g`` shows the last check of each short head, and ``-r`` and
-``--promexport`` count their outcomes.  The stored checks are removed when the
-bucket is rescanned, and by ``-d``.
+Each check is printed under its object and stored with the bucket's results:
+``-g`` shows each object's last check, and ``-r`` and ``--promexport`` count
+their outcomes.  The stored checks are removed when the bucket is rescanned,
+and by ``-d``.  Results and checks stored by 5.7 / 5.8 are ignored.
 
 A scan can repair what it finds, without review::
 
-         $ rgw-gap-list --repair --yes-i-really-really-mean-it
+         $ rgw-gap-list --check-repeat --repair --yes-i-really-really-mean-it
 
-When a bucket's scan ends, its short heads are handed to a separate thread,
-which checks and repairs them while the scan moves on; the process waits for
-it at the end.  A process stopped by a signal leaves the queued buckets
+When a bucket's scan ends, its repeated data is handed to a separate thread,
+which checks and repairs it while the scan moves on; the process waits for it
+at the end.  A process stopped by a signal leaves the queued buckets
 unchecked: run ``-x --repair`` for them.
 
 Multi-process operation
