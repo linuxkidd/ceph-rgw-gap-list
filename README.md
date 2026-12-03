@@ -87,8 +87,10 @@ rgw-gap-list -x                                 # repaired objects are dropped
 A scan can repair what it finds, without review, so it also needs `--yes-i-really-really-mean-it`:
 
 ```bash
-rgw-gap-list --repair --yes-i-really-really-mean-it [--verify-md5]
+rgw-gap-list --repair --yes-i-really-really-mean-it --verify-md5
 ```
+
+`--verify-md5` is recommended here: with no review, it is the check that each source's data is whole before it is copied. An object repaired earlier in the run can become the source for a later repair; with `--verify-md5`, its whole contents are checked against its ETag first. It reads each source and repaired object in full.
 
 When a bucket's scan ends, its short heads are handed to a separate thread, which checks, searches and repairs them as above while the scan moves on to the next bucket. The scan never waits for it, and the source search lists each tail bucket once per scanned bucket. At the end, the process waits for the thread to finish the queued buckets. If it is stopped (a signal), queued buckets are left unchecked: run `-x --repair` for them.
 
