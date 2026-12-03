@@ -16,9 +16,11 @@ v6.0: Repeated data ( issue #16 ) replaces the data check of 5.7 / 5.8,
         ignoring bl_ofs: introduced by 81145b1a129, fixed by dfdbb84a19c.
         Affected upstream releases: 20.2.3, 20.2.4 ( fixed in 20.2.5 ) and
         21.0.0 ( fixed in 21.0.1 ); downstream builds may carry the backport.  It damages single-part objects of up to
-        rgw_max_chunk_size; a larger one only when the copy rewrites its data
-        ( other placement / pool, encryption, compression ), and then only
-        its head: tails are never damaged.
+        rgw_max_chunk_size.  A larger one is damaged only when the copy
+        rewrites its data ( another placement rule, storage class or pool; a
+        source head larger than the destination's rgw_max_chunk_size;
+        encryption ), and then only its head: tails are never damaged.  Such
+        objects have tails, so '--check-repeat' checks them too.
       - '--check-repeat' ( opt-in, it reads data ): while scanning, each
         single-part object whose head is larger than the period has 64 KiB read
         at 0 and at the period; only if those match is the head checked for
@@ -3405,7 +3407,9 @@ class RepeatedDataRepairer:
     def read_object(self, head: str, locator: str, layout: Dict, keep: int = 0) -> Tuple[Optional[str], bytes, str]:
         """
         Read a single-part object's data from RADOS: its head, then each tail stripe
-        ( '<tail marker>__shadow[:<tail instance>]_<prefix><n>' ).
+        ( '<tail marker>__shadow[:<tail instance>]_<prefix><n>' ).  Only the head
+        can be damaged; the tails are read because the ETag, which the MD5 is
+        compared with, covers the whole object.
 
         Returns:
             ( MD5 of the data or None, its first keep bytes, why the MD5 is None )

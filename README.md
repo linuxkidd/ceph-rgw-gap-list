@@ -46,7 +46,12 @@ The cause is `DataProcessorFilter::handle_data` (`src/rgw/rgw_op.h`), which copi
 
 - Damage needs `rgw_max_chunk_size` larger than `rgw_get_obj_max_req_size`. With both at their 4M default, no head is larger than the period.
 - A single-part object larger than the period and no larger than `rgw_max_chunk_size` (all head, no tail) is damaged from the period to its end. A copy onto itself damages the original.
-- A larger single-part object (a head and tails) is normally copied by copying its head directly and sharing its tails, and is not damaged. Only when the copy has to rewrite the data (another placement rule, storage class or data pool; encryption or compression applied by the copy; a source without a tail tag) is its head damaged, from the period to `rgw_max_chunk_size`. Its tails are not.
+- A larger single-part object (a head and tails) is normally copied by copying its head directly and sharing its tails, and is not damaged. But `RGWRados::copy_obj` rewrites the whole object through the faulty filter when:
+  - the copy changes the placement rule or storage class (for example a CopyObject with `x-amz-storage-class`, often used to move an object to another storage class), or the data pool;
+  - the source's head is larger than the destination's `rgw_max_chunk_size` (for example after the chunk size was lowered);
+  - the source is encrypted, or the copy requests encryption (SSE-C, SSE-S3, SSE-KMS). Encrypted objects can't be checked from RADOS, so these copies are not detected.
+
+  Such a copy gets new tails, intact, and a head damaged from the period to `rgw_max_chunk_size`. That is why `--check-repeat` also checks objects with tails, and why a hit can be an object with tails: it is only listed when its head repeats and its MD5 differs from its ETag, so a hit is real damage. An intact object costs two 64 KiB reads.
 - Multipart objects are not affected: their head holds no data.
 
 Affected upstream releases:

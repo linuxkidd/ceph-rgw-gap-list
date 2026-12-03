@@ -212,10 +212,15 @@ single-part object larger than the period and no larger than
 ``rgw_max_chunk_size`` ( no tail ) is damaged from the period to its end; a
 copy onto itself damages the original.  A larger single-part object is
 normally copied by copying its head directly and sharing its tails, and is not
-damaged; only when the copy has to rewrite the data ( another placement rule,
-storage class or data pool; encryption or compression applied by the copy; a
-source without a tail tag ) is its head damaged, from the period to
-``rgw_max_chunk_size``.  Multipart objects are not affected.
+damaged.  But the copy rewrites the whole object through the faulty filter
+when it changes the placement rule or storage class ( e.g. a CopyObject with
+``x-amz-storage-class`` ) or the data pool, when the source's head is larger
+than the destination's ``rgw_max_chunk_size``, or when the source is encrypted
+or the copy requests encryption ( not detectable from RADOS ).  Its head is
+then damaged from the period to ``rgw_max_chunk_size``, and its new tails are
+intact.  So --check-repeat also checks objects with tails; a hit needs a
+repeating head and an MD5 that differs from the ETag, so it is real damage.
+Multipart objects are not affected.
 
 Affected upstream releases: 20.2.3 and 20.2.4 ( Tentacle; fixed in 20.2.5 )
 and 21.0.0 ( development; fixed in 21.0.1 ).  19.x and 20.0.0 to 20.2.2 are
