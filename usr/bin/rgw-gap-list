@@ -3023,6 +3023,11 @@ class ShortHeadRepairer:
 
     Uses its own data pool ioctxs: the version check relies on the ioctx's "last
     version read", which a concurrent scan on a shared ioctx would change.
+
+    The head of an object whose name starts with '_' is stored under a RADOS
+    locator ( see CephGapScanner.head_locator ).  The locator is ioctx-wide state,
+    and a source and its copy can share an ioctx, so every op sets it first ( "" for
+    none ); the repairer's ioctxs are only used by the thread running it.
     """
 
     def __init__(self, ceph: CephClusterConnection, repair: bool = False, verify_md5: bool = False) -> None:
@@ -3093,21 +3098,27 @@ class ShortHeadRepairer:
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             return None, f"radosgw-admin {' '.join(args)} output is not valid JSON: {e}"
 
-    def locate(self, rados_object: str) -> Optional[rados.Ioctx]:
-        """The data pool ioctx holding an object, or None."""
+    @staticmethod
+    def located(ioctx: rados.Ioctx, locator: str) -> rados.Ioctx:
+        """The ioctx, with its locator set for the next op ( "" for none )."""
+        ioctx.set_locator_key(locator)
+        return ioctx
+
+    def locate(self, rados_object: str, locator: str = "") -> Optional[rados.Ioctx]:
+        """The data pool ioctx holding an object, or None.  Set the locator again before each op on it."""
         for ioctx in self.ioctxs:
             try:
-                ioctx.stat(rados_object)
+                self.located(ioctx, locator).stat(rados_object)
                 return ioctx
             except rados.ObjectNotFound:
                 continue
         return None
 
-    def stat(self, rados_object: str) -> Tuple[str, int]:
+    def stat(self, rados_object: str, locator: str = "") -> Tuple[str, int]:
         """( "found", size ), ( "missing", 0 ) or ( "error", 0 ), trying each data pool."""
         for ioctx in self.ioctxs:
             try:
-                return "found", ioctx.stat(rados_object)[0]
+                return "found", self.located(ioctx, locator).stat(rados_object)[0]
             except rados.ObjectNotFound:
                 continue
             except rados.Error as e:
@@ -3119,7 +3130,7 @@ class ShortHeadRepairer:
         """The tags holding references to a tail object, or None if they can't be read."""
         for ioctx in self.ioctxs:
             try:
-                return decode_refcount(ioctx.get_xattr(rados_object, "refcount"))
+                return decode_refcount(self.located(ioctx, "").get_xattr(rados_object, "refcount"))
             except rados.ObjectNotFound:
                 continue
             except rados.NoData:
@@ -3145,8 +3156,11 @@ class ShortHeadRepairer:
         # the S3 name, with any version in "version"
         rec = {"bucket": bucket, "object": object_name, "key": object_name, "head_object": head,
                "tail_object": short_head.get("tail_object"), "status": "ERROR"}
+        locator = CephGapScanner.head_locator(head, object_name)
+        if locator:
+            rec["head_locator"] = locator
 
-        state, head_size = self.stat(head)
+        state, head_size = self.stat(head, locator)
         if state == "missing":
             rec["status"] = "GONE"
             rec["detail"] = "head object no longer exists"
@@ -3278,10 +3292,13 @@ class ShortHeadRepairer:
                 for holder_name, holder_head in holders[tail]:
                     if tail_bucket == rec["bucket"] and holder_head == rec["head_object"]:
                         continue   # The short head object itself
-                    state, size = self.stat(holder_head)
+                    locator = CephGapScanner.head_locator(holder_head, holder_name, marker)
+                    state, size = self.stat(holder_head, locator)
                     name, instance = self.name_and_version(holder_head, holder_name, marker)
                     entry = {"object": f"s3://{tail_bucket}/{name}", "bucket": tail_bucket, "key": name,
                              "head_object": holder_head, "head_size": size}
+                    if locator:
+                        entry["head_locator"] = locator
                     if instance:
                         entry["version"] = instance
                     if state == "found" and size >= rec["expected_head_size"]:
@@ -3307,6 +3324,8 @@ class ShortHeadRepairer:
             layout = self.layouts.get((rec["bucket"], rec["head_object"]))
             expected = rec["expected_head_size"]
             repair = {"status": "NOT REPAIRABLE", "dest_head": rec["head_object"], "bytes": expected}
+            if rec.get("head_locator"):
+                repair["dest_locator"] = rec["head_locator"]
             rec["repair"] = repair
             if layout is None:
                 repair["detail"] = "no manifest"
@@ -3336,6 +3355,8 @@ class ShortHeadRepairer:
                     continue
                 repair.update({"status": "READY", "source": src["object"], "source_head": src["head_object"],
                                "md5_checkable": layout["md5_checkable"]})
+                if src.get("head_locator"):
+                    repair["source_locator"] = src["head_locator"]
                 if src.get("version"):
                     repair["source_version"] = src["version"]
                 repair.pop("detail", None)
@@ -3363,7 +3384,7 @@ class ShortHeadRepairer:
             if ioctx is None:
                 logger.error("Tail %s not found", tail)
                 return None
-            data = ioctx.read(tail, length, 0)
+            data = self.located(ioctx, "").read(tail, length, 0)
             if len(data) != length:
                 logger.error("Tail %s holds %i bytes, %i expected", tail, len(data), length)
                 return None
@@ -3378,12 +3399,13 @@ class ShortHeadRepairer:
         layout = self.layouts[(rec["bucket"], rec["head_object"])]
         expected = repair["bytes"]
         dest, source = repair["dest_head"], repair["source_head"]
+        dest_loc, source_loc = repair.get("dest_locator", ""), repair.get("source_locator", "")
         repair["status"] = "FAILED"
-        src_io, dst_io = self.locate(source), self.locate(dest)
+        src_io, dst_io = self.locate(source, source_loc), self.locate(dest, dest_loc)
         if src_io is None or dst_io is None:
             repair["detail"] = f"{'source' if src_io is None else 'damaged'} head no longer exists"
             return
-        data = src_io.read(source, expected, 0)
+        data = self.located(src_io, source_loc).read(source, expected, 0)
         if len(data) != expected:
             repair["detail"] = f"source head now holds {len(data)} bytes"
             return
@@ -3397,7 +3419,7 @@ class ShortHeadRepairer:
                 repair["md5"] = "source verified"
 
         # Read the damaged head ( for its version ) and check it is still the one checked.
-        current = dst_io.read(dest, expected + 1, 0)
+        current = self.located(dst_io, dest_loc).read(dest, expected + 1, 0)
         version = dst_io.get_last_version()
         if len(current) != rec["head_size"]:
             repair["detail"] = f"damaged head now holds {len(current)} bytes ( {rec['head_size']} when checked ): not written"
@@ -3409,11 +3431,11 @@ class ShortHeadRepairer:
             op.assert_version(version)
             op.write_full(data)
             try:
-                dst_io.operate_write_op(op, dest)
+                self.located(dst_io, dest_loc).operate_write_op(op, dest)
             except rados.Error as e:
                 repair["detail"] = f"object changed since it was checked, not written ( {e} )"
                 return
-        written = dst_io.read(dest, expected + 1, 0)
+        written = self.located(dst_io, dest_loc).read(dest, expected + 1, 0)
         if written != data:
             repair["detail"] = f"read back {len(written)} bytes that do not match what was written"
             return
