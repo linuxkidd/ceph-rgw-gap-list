@@ -11,9 +11,10 @@ v5.7: Short head detection: a single-part S3 object whose head RADOS object
         HEAD ( by -g, -x, -r and --promexport ).  This is the silent data loss
         of a CopyObject ( or a rename ) with rgw_max_chunk_size larger than
         rgw_get_obj_max_req_size: only the first rgw_get_obj_max_req_size bytes
-        of the head are copied.  The sizes come from the stats the scan already
-        makes, so the check costs no extra RADOS ops.  Confirm the results, and
-        find intact sources, with rgw-short-head-verify.
+        of the head are copied ( present only in some Ceph versions ).  The
+        sizes come from the stats the scan already makes, so the check costs
+        no extra RADOS ops.  Confirm the results, and find intact sources,
+        with rgw-short-head-verify.
       - Versioned buckets: an object's OLH is no longer counted as an object
         besides its versions ( '-r' showed e.g. 4/2 objects processed )
 v5.6: Correctness, coordination and robustness fixes:

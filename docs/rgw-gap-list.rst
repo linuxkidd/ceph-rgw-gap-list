@@ -153,6 +153,11 @@ RADOS objects are shared with the source and keep their full size.  During the
 scan, a single-part object whose head is smaller than its largest tail is
 recorded as a short head ( assuming ``rgw_obj_stripe_size`` equals
 ``rgw_max_chunk_size`` ).  The check uses the sizes from the scan's own stats.
+This bug is present only in some Ceph versions: check the RGW version the
+cluster runs, and has run in the past, against the Ceph release notes and
+tracker.  On unaffected versions the check simply finds no short heads, unless
+the same damage came from another cause.
+
 Objects with a missing or failed stat are counted as unchecked ( ``-r`` ).
 Each version in a versioned bucket is checked on its own, and is reported as
 ``<object>[<version id>]``.

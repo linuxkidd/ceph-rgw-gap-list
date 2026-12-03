@@ -12,7 +12,9 @@ rgw_get_obj_max_req_size bytes of a single-part object's head, while the tail
 RADOS objects are shared ( reference counted ) with the source, so they keep
 their full size.  The data between the two sizes is lost from the copy.  An
 object rename ( a copy, then a delete of the source ) loses it entirely once
-the source's head is deleted.
+the source's head is deleted.  This bug is present only in some Ceph
+versions: check the RGW version the cluster runs ( and has run ) against the
+Ceph release notes and tracker.
 
 rgw-gap-list flags these during its scan ( head smaller than the largest tail ).
 For each one, this script:

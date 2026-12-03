@@ -40,6 +40,8 @@ All instances should run the same version: older versions do not take the locks.
 
 With `rgw_max_chunk_size` larger than `rgw_get_obj_max_req_size` (for example 16M and 4M), an S3 CopyObject of a single-part object copies only the first `rgw_get_obj_max_req_size` bytes of the head RADOS object. The tail RADOS objects are shared with the source (reference counted), so they keep their full size. The copy silently loses the bytes between the two sizes. An object rename (copy, then delete the source) loses them entirely once the source's head is deleted. Multipart objects are not affected: their head holds no data.
 
+This bug is present only in some Ceph versions: check the RGW version your cluster runs, and has run in the past, against the Ceph release notes and tracker. The detection is harmless on unaffected versions; it simply finds no short heads, unless the same damage came from another cause.
+
 During its scan, `rgw-gap-list` compares each single-part object's head with its tails, using the sizes from the stats it already makes (no extra RADOS ops). A head smaller than the largest tail is recorded as a **short head**. This assumes `rgw_obj_stripe_size` equals `rgw_max_chunk_size`, so that a complete head is at least as large as any tail.
 
 - `-g` lists them as `s3://<bucket>/<object> SHORT HEAD <head> <size> < <tail> <size>`, and `-x` re-checks them (dropping those now complete or gone).
@@ -57,7 +59,7 @@ rgw-gap-list -x -j | rgw-short-head-verify -j > short-heads.json
 - It decodes the tail's `refcount` xattr: the tags of every object still sharing the tails. `(original)` is the implicit reference of the object that first wrote them.
 - It lists the bucket that owns the tails once (`bucket radoslist`) for other objects sharing them, and stats their heads. **INTACT** names an object with a complete head (copy it again, once the configuration is fixed, to restore the data). **DAMAGED** means only other short copies share the tails. **NOT FOUND** means the source is gone, as after a rename. `--no-source` skips this search.
 
-To stop new damage, set `rgw_get_obj_max_req_size` to at least `rgw_max_chunk_size`.
+On an affected version, set `rgw_get_obj_max_req_size` to at least `rgw_max_chunk_size` to stop new damage.
 
 ## Systemd Unit Files
 
