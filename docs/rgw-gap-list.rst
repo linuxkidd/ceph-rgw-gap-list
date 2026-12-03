@@ -23,6 +23,13 @@ This tool helps maintain data integrity in Ceph RGW systems by detecting
 missing or inconsistent objects across buckets. It can operate on all buckets 
 or specific buckets, with options to exclude certain buckets from processing.
 
+The head of an object whose name starts with ``_`` is stat'd with its RADOS
+locator (``<marker>_<name>``).  RADOS objects that ``bucket radoslist`` lists
+but RGW never creates (the head of a delete marker; for a versioned object
+whose name starts with ``_``, its OLH under the index's escaped name) are not
+recorded as gaps once confirmed, and ``-x`` drops any that earlier versions
+recorded.
+
 Options
 =======
 .. option:: -h, --help
