@@ -7,6 +7,8 @@ Version: 5.6
 
 ## Major version change log
 v5.6: Correctness, coordination and robustness fixes:
+        - Recording a gap no longer re-serializes all pending results ( up to
+          4mb ) to check their size, which slowed buckets with many gaps
         - Fixed a deadlock and lost gaps when an object had to be checked in
           more than one data pool; only ENOENT counts as a gap (other stat
           errors are retried, then mark the bucket scan FAILED)
@@ -594,6 +596,7 @@ class CephGapScanner:
         self.max_inflight = 15000
         self.processed_bucket_count = 0
         self.results = {}
+        self.results_size = len(json.dumps(self.results))  # Serialized size of self.results, kept up to date
         self.shard_count = 1
         self.skipped_bucket_count = 0
         self.total_bucket_count = 0 
@@ -1045,12 +1048,21 @@ class CephGapScanner:
             # span a 4mb results object flush is only counted once.
             self.bucket_gap_objects.add(object_name)
             self.bucket_objects_with_gaps += 1
+        # self.results_size tracks len(json.dumps(self.results)) exactly as entries are
+        # added: re-serializing the results for every gap cost milliseconds per gap
+        # once they grew toward 4mb, slowing scans of buckets with many gaps.
+        # ( json.dumps output is ASCII, so its length is its size in bytes. )
         if object_name not in self.results:
-            self.results[object_name]={ "epoch": round(time.time(), 3), "missing_rados_objects": [ ] }
-        self.results[object_name]["missing_rados_objects"].append(rados_object)
+            epoch = round(time.time(), 3)
+            self.results_size += (2 if self.results else 0) + len(json.dumps(object_name)) + 2 \
+                + len(json.dumps({"epoch": epoch, "missing_rados_objects": []}))
+            self.results[object_name]={ "epoch": epoch, "missing_rados_objects": [ ] }
+        missing = self.results[object_name]["missing_rados_objects"]
+        self.results_size += (2 if missing else 0) + len(json.dumps(rados_object))
+        missing.append(rados_object)
         self.bucket_gap_count += 1
 
-        if len(json.dumps(self.results).encode("utf-8")) >= 1<<22: # 4mb
+        if self.results_size >= 1<<22: # 4mb
             self.write_result_object(bucket_name, False)
 
     def write_result_object(self, bucket_name: str = '', final: bool = False) -> None:
@@ -1063,22 +1075,23 @@ class CephGapScanner:
         """
         if len(self.results):
             self.bucket_gap_results_obj_count += 1  # Increment first, so 0 means no objects in the bucket status omap.
-            results_stored_size = len(json.dumps(self.results).encode("utf-8"))
+            results_data = json.dumps(self.results)   # Serialized once for the size, the write and any error dump
             results_object = f"{self.RESULTS_OBJECT_NAME}.{bucket_name}.{self.bucket_gap_results_obj_count}"
-            logger.info("Writing result object %s of %i bytes", results_object, results_stored_size)
+            logger.info("Writing result object %s of %i bytes", results_object, len(results_data))
             if not self.ceph.stat_syncpool_object(results_object):
                 self.ceph.write_syncpool_object_data(results_object,"")
 
             try:
-                self.ceph.write_syncpool_object_data(results_object,json.dumps(self.results))
+                self.ceph.write_syncpool_object_data(results_object,results_data)
             except Exception as e:
                 logger.error("Failed to write results to %s: %s", results_object, e)
-                logger.critical("Dumping result here due to failure to write %s: %s", results_object, json.dumps(self.results))
+                logger.critical("Dumping result here due to failure to write %s: %s", results_object, results_data)
             else:
                 bucket_statistics = { "results_obj_count": self.bucket_gap_results_obj_count, "gap_count": self.bucket_gap_count, "latest_scan": round(time.time(),3) }
                 self.ceph.write_syncpool_omap(self.RESULTS_OBJECT_NAME, bucket_name, json.dumps(bucket_statistics))
 
             self.results={}
+            self.results_size = len(json.dumps(self.results))
             if final:
                 self.bucket_gap_results_obj_count = 0
         else:
