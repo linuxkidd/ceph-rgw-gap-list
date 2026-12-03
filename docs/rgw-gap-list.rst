@@ -107,7 +107,8 @@ Options
 .. option:: --promexport
 
    Prometheus Export: gap counts per bucket and kind, short heads per bucket
-   ( ``rgw_gap_short_head_objects`` ), bucket scan states, last
+   ( ``rgw_gap_short_head_objects`` ) and the outcomes of their last check
+   ( ``rgw_gap_short_head_checks`` ), bucket scan states, last
    completion time, and active hosts / processes.  All other processing and
    output options are ignored if this flag is specified.
 
@@ -143,6 +144,30 @@ Options
    (``verify_errors`` in JSON output).  Short heads are stat'd again: those now
    complete or gone are dropped ( ``short_heads_fixed`` in JSON output ).
 
+.. option:: --source-search
+
+   With -x: confirm each short head against the RGW manifest, search the
+   bucket holding its tails for an intact source, and plan its repair.  A dry
+   run: nothing is written.  Each tail bucket is listed once
+   ( ``bucket radoslist`` ).  See `Short heads`_.
+
+.. option:: --repair
+
+   With -x: as --source-search, then repair the READY short heads at the RADOS
+   level ( see `Short heads`_ ).  While scanning: repair the short heads the
+   scan finds, on a separate thread; this also requires
+   --yes-i-really-really-mean-it.
+
+.. option:: --verify-md5
+
+   With --repair: read whole objects from RADOS and check their MD5 against the
+   ETag, the source before writing and the repaired object after
+   ( single-part, uncompressed, unencrypted objects ).
+
+.. option:: --yes-i-really-really-mean-it
+
+   Confirm --repair while scanning: short heads are repaired without review.
+
 Short heads
 ===========
 
@@ -162,10 +187,41 @@ Objects with a missing or failed stat are counted as unchecked ( ``-r`` ).
 Each version in a versioned bucket is checked on its own, and is reported as
 ``<object>[<version id>]``.
 
-Confirm them against the RGW manifest, and find an intact source to restore
-from, with ``rgw-short-head-verify``::
+Confirm them against the RGW manifest, find an intact source and plan their
+repair ( a dry run ) with ``-x --source-search``; repair them with
+``-x --repair``::
 
-         $ rgw-gap-list -g -j | rgw-short-head-verify
+         $ rgw-gap-list -x --source-search
+         $ rgw-gap-list -x --repair --verify-md5
+
+A copy's head holds the same stored bytes as its source's head, so a short
+head with an INTACT source ( another object sharing its tails, with a complete
+head ) is repaired by writing the first ``expected_head_size`` bytes of the
+source's head over the damaged head's data.  The head's xattrs ( manifest,
+ETag, ACL, metadata ) are kept; the tails, their refcounts and the bucket index
+are not touched.  A short head is NOT REPAIRABLE when no intact source has the
+same data ( ETag, size and manifest layout ), when its manifest itself records
+the short head size ( re-copy the object through RGW ), or when it is
+encrypted.  Before writing, the damaged head is read again and must be
+unchanged; the write is guarded by the head's RADOS object version, so an
+object RGW rewrites meanwhile is never overwritten ( FAILED ), and the head is
+read back afterwards ( REPAIRED ).  Each repair is logged at WARNING.  In a
+multisite configuration a RADOS write is not logged for sync: check each zone
+on its own.
+
+Each check is printed under its short head and stored with the bucket's
+results: ``-g`` shows the last check of each short head, and ``-r`` and
+``--promexport`` count their outcomes.  The stored checks are removed when the
+bucket is rescanned, and by ``-d``.
+
+A scan can repair what it finds, without review::
+
+         $ rgw-gap-list --repair --yes-i-really-really-mean-it
+
+When a bucket's scan ends, its short heads are handed to a separate thread,
+which checks and repairs them while the scan moves on; the process waits for
+it at the end.  A process stopped by a signal leaves the queued buckets
+unchecked: run ``-x --repair`` for them.
 
 Multi-process operation
 =======================

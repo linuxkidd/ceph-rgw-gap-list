@@ -3,9 +3,21 @@
 """
 By: Michael J. Kidd (linuxkidd)
 Last Revision: 2026-12-03
-Version: 5.7
+Version: 5.8
 
 ## Major version change log
+v5.8: Short head confirmation, source search and RADOS-level repair are
+        built in ( replacing rgw-short-head-verify ):
+      - '-x --source-search': confirm each short head against the RGW
+        manifest, find an intact source ( another object sharing its tails,
+        with a complete head ) and plan its repair; a dry run
+      - '-x --repair [--verify-md5]': also write the source head's bytes
+        over the damaged head's data ( version guarded, read back )
+      - '--repair --yes-i-really-really-mean-it' while scanning: each
+        bucket's short heads are checked and repaired on a separate thread
+        when its scan ends, so the scan never waits for them
+      - Checks are stored in 'checks.<bucket>' with the bucket's results:
+        '-g' shows them, '-r' and '--promexport' count their outcomes
 v5.7: Short head detection: a single-part S3 object whose head RADOS object
         is smaller than its largest tail RADOS object is reported as a SHORT
         HEAD ( by -g, -x, -r and --promexport ).  This is the silent data loss
@@ -13,8 +25,7 @@ v5.7: Short head detection: a single-part S3 object whose head RADOS object
         rgw_get_obj_max_req_size: only the first rgw_get_obj_max_req_size bytes
         of the head are copied ( present only in some Ceph versions ).  The
         sizes come from the stats the scan already makes, so the check costs
-        no extra RADOS ops.  Confirm the results, and find intact sources,
-        with rgw-short-head-verify.
+        no extra RADOS ops.
       - Versioned buckets: an object's OLH is no longer counted as an object
         besides its versions ( '-r' showed e.g. 4/2 objects processed )
 v5.6: Correctness, coordination and robustness fixes:
@@ -111,9 +122,10 @@ Usage can be had by passing '--help' to the script.
   '-m' parameter.
 - The '-g', '-r' and '-x' parameters support json output by adding '-j' flag.
 - Short heads ( see v5.7 ) are listed by '-g' / '-x' as
-  "s3://<bucket>/<object> SHORT HEAD <head> <size> < <tail> <size>"; pipe
-  'rgw-gap-list -g -j' to 'rgw-short-head-verify' to confirm them against the
-  RGW manifest and find an intact source to restore from.
+  "s3://<bucket>/<object> SHORT HEAD <head> <size> < <tail> <size>"; confirm
+  them against the RGW manifest, find an intact source and plan their repair
+  with '-x --source-search', and repair them with '-x --repair' ( see v5.8 and
+  the README ).
 - A bucket whose scan could not be completed reliably ( radosgw-admin failure,
   persistent RADOS stat errors ) is reported as FAILED by '-r' and is rescanned
   on the next run.
@@ -145,6 +157,7 @@ import queue
 import random
 import re
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -432,6 +445,24 @@ class CephClusterConnection:
                 return "error", 0
         return "missing", 0
 
+    def open_data_ioctxs(self) -> List:
+        """
+        Open a separate ioctx for each data pool ( for the short head repairer,
+        which needs its own: see ShortHeadRepairer ).
+
+        Returns:
+            List: rados.Ioctx for each data pool that exists
+        """
+        ioctxs = []
+        for pool_name in self.pool_names:
+            try:
+                ioctxs.append(self.cluster.open_ioctx(pool_name))
+            except rados.ObjectNotFound:
+                logger.warning("Pool %s does not exist, skipping it.", pool_name)
+        if not ioctxs:
+            raise RuntimeError("None of the data pools exist.")
+        return ioctxs
+
     def write_syncpool_object_data(self, object_name: str = "", contents: Union[str,bytes] = "") -> None:
         """
         Write data to an object in the sync pool.
@@ -707,6 +738,7 @@ class CephGapScanner:
     HEARTBEAT_INTERVAL = 10   # Seconds between sync state refreshes / status logs while scanning
     HEARTBEAT_STALE_SECONDS = 120  # A process not seen for this long is considered dead
     LOCK_OBJECT_PREFIX = "lock."   # Per-bucket scan lock objects: lock.<bucket>
+    CHECKS_OBJECT_PREFIX = "checks."   # Short head checks / repairs: omap of checks.<bucket>, keyed by object
     LOCK_NAME = "rgw-gap-list-scan"
     STARTUP_LOCK_OBJECT = "sync-init"  # Serializes sync object setup / reset / deletion
     STARTUP_LOCK_SECONDS = 120         # Expiry if the holder dies; renewed during long setups
@@ -736,6 +768,13 @@ class CephGapScanner:
         self.total_bucket_count = 0
 
         self.startup_lock_renewed = None        # Last renewal time while held, else None
+
+        # Short head checks / repairs ( see ShortHeadRepairer ): with -x, run by
+        # generate_gap_list; while scanning, by a thread fed one batch per bucket.
+        self.repairer = None
+        self.repair_queue = None
+        self.repair_thread = None
+        self.repair_pending = []            # This bucket's short heads, queued when its scan ends
 
         # Last reported progress, re-published by the heartbeat thread
         self.current_bucket = ''
@@ -1118,7 +1157,8 @@ class CephGapScanner:
             # List the namespace rather than trusting the header, so results objects of
             # buckets missing from it (e.g. after a failed write) are removed too.
             logger.critical("Deleting gap results object(s)...")
-            for results_object in self.ceph.list_syncpool_objects(f"{self.RESULTS_OBJECT_NAME}."):
+            for results_object in self.ceph.list_syncpool_objects(f"{self.RESULTS_OBJECT_NAME}.") + \
+                                  self.ceph.list_syncpool_objects(self.CHECKS_OBJECT_PREFIX):
                 logger.info("Deleting results object: %s", results_object)
                 self.ceph.remove_syncpool_object(results_object)
         else:
@@ -1139,6 +1179,11 @@ class CephGapScanner:
                         self.ceph.remove_syncpool_object(results_object)
                     elif idx > known:
                         break
+                # The short head checks belong to these results
+                checks_object = f"{self.CHECKS_OBJECT_PREFIX}{bucket_name}"
+                if self.ceph.stat_syncpool_object(checks_object):
+                    logger.info("Deleting short head checks object: %s", checks_object)
+                    self.ceph.remove_syncpool_object(checks_object)
 
         if remove_all:
             if self.ceph.stat_syncpool_object(self.RESULTS_OBJECT_NAME):
@@ -1627,8 +1672,56 @@ class CephGapScanner:
                 if not bucket_data:
                     del gap_results[bucket_name]
 
+        # Short head checks: with -x and a repairer ( --source-search / --repair ), every
+        # short head still listed is confirmed, its source searched and its repair
+        # planned ( or applied ) now, in one batch, and the records stored; otherwise
+        # the stored records of the last check are shown.  A repaired short head is
+        # dropped from the list, like one found complete above.
+        checks = []
+        repaired = []
+        if verify and self.repairer is not None:
+            items = [(bucket_name, object_name, object_data["short_head"]) for bucket_name, bucket_data in gap_results.items()
+                     for object_name, object_data in bucket_data.items() if "short_head" in object_data]
+            if items:
+                checks = self.repairer.process(items)
+            by_bucket = defaultdict(list)
+            for rec in checks:
+                by_bucket[rec["bucket"]].append(rec)
+            for bucket_name, records in by_bucket.items():
+                self.store_checks(bucket_name, records)
+            for rec in checks:
+                object_data = gap_results[rec["bucket"]][rec["key"]]
+                if rec.get("repair", {}).get("status") == "REPAIRED":
+                    repaired.append(rec)
+                    del object_data["short_head"]
+                    if not object_data["missing_rados_objects"]:
+                        del gap_results[rec["bucket"]][rec["key"]]
+                    if not gap_results[rec["bucket"]]:
+                        del gap_results[rec["bucket"]]
+                else:
+                    object_data["short_head"]["check"] = rec
+        else:
+            for bucket_name, bucket_data in gap_results.items():
+                if not any("short_head" in object_data for object_data in bucket_data.values()):
+                    continue
+                stored = self.read_checks(bucket_name)
+                for object_name, object_data in bucket_data.items():
+                    rec = stored.get(object_name)
+                    if rec and "short_head" in object_data and rec.get("head_object") == object_data["short_head"]["rados_object"]:
+                        object_data["short_head"]["check"] = rec
+
         short_head_count = sum(1 for bucket_data in gap_results.values() for object_data in bucket_data.values()
                                if "short_head" in object_data)
+        check_counts: Dict[str, int] = defaultdict(int)
+        repair_counts: Dict[str, int] = defaultdict(int)
+        for rec in checks:
+            check_counts[rec["status"]] += 1
+            if "repair" in rec:
+                repair_counts[rec["repair"]["status"]] += 1
+
+        def check_line(rec: Dict) -> str:
+            when = f" {datetime.fromtimestamp(rec['checked']).strftime('%Y-%m-%d %H:%M:%S')}" if rec.get("checked") else ""
+            return f"  check{when}: {format_short_head_check(rec)}"
 
         if self.json:
             dump_object = {"active_processes": bool(len(running_hosts) > 0), "verified": verify }
@@ -1637,6 +1730,9 @@ class CephGapScanner:
                 dump_object['short_heads_fixed'] = short_heads_fixed
                 dump_object['verify_errors'] = verify_errors
             dump_object['short_head_count'] = short_head_count
+            if checks:
+                dump_object['short_head_checks'] = {"counts": dict(check_counts), "repairs": dict(repair_counts),
+                                                    "repaired": repaired}
             print(json.dumps(dump_object | { "gap_results": gap_results }))
         else:
             missing_text = "STILL MISSING" if verify else "MISSING"
@@ -1651,13 +1747,25 @@ class CephGapScanner:
                     if short_head:
                         print(f"s3://{bucket_name}/{object_name} {short_text} {short_head['rados_object']} "
                               f"{short_head['size']} < {short_head['tail_object']} {short_head['tail_size']}")
+                        if short_head.get("check"):
+                            print(check_line(short_head["check"]))
+            for rec in repaired:
+                print(f"s3://{rec['bucket']}/{rec['key']} REPAIRED SHORT HEAD {rec['head_object']}")
+                print(check_line(rec))
 
         if not self.json:
             verified="Verified " if verify else ""
             found=f", but found {found_count} rados objects" if found_count else ""
             print(f"{verified}Missing {missing_count} rados objects{found}")
             fixed = f", {short_heads_fixed} no longer short or present" if short_heads_fixed else ""
+            fixed += f", {len(repaired)} repaired" if repaired else ""
             print(f"{verified}Short heads: {short_head_count} S3 objects{fixed}")
+            if checks:
+                print(f"Short heads checked: {len(checks)}" + "".join(f", {k}: {v}" for k, v in sorted(check_counts.items())))
+            if repair_counts:
+                dry_run = "READY" in repair_counts and not self.repairer.apply
+                print("Repairs: " + ", ".join(f"{k}: {v}" for k, v in sorted(repair_counts.items())) +
+                      ("  ( dry run: add --repair to write )" if dry_run else ""))
             if verify_errors:
                 print(f"WARNING: {verify_errors} rados object(s) could not be verified and are still listed.")
 
@@ -1682,6 +1790,14 @@ class CephGapScanner:
 
         running_hosts = self.get_other_running_hosts()
         bucket_state = self.get_buckets_state()
+        # What became of the short heads checked ( see ShortHeadRepairer ), e.g. repaired: 2
+        for bucket_name, data in bucket_state.items():
+            if isinstance(data, dict) and data.get('short_head_count'):
+                outcomes = defaultdict(int)
+                for rec in self.read_checks(bucket_name).values():
+                    outcomes[self.check_outcome(rec)] += 1
+                if outcomes:
+                    data['short_head_checks'] = dict(outcomes)
         if self.json:
             print(json.dumps({"active_hosts": running_hosts,"bucket_state": bucket_state}))
         else:
@@ -1719,6 +1835,8 @@ class CephGapScanner:
                         rate = f" ({data['objects_per_sec']:.1f} obj/s)" if 'objects_per_sec' in data else ""
                         short = f", {data['short_head_count']} short heads" if data.get('short_head_count') else ""
                         unchecked = f" ({data['short_head_unchecked']} unchecked)" if data.get('short_head_unchecked') else ""
+                        if data.get('short_head_checks'):
+                            short += " (" + ", ".join(f"{n} {k}" for k, n in sorted(data['short_head_checks'].items())) + ")"
                         output_line += (f"Last Scan Completed: {dt} in {hum}{rate}, found {data.get('bucket_objects_with_gaps',0)} S3 / "
                                         f"{data.get('gap_count',0)} rados gaps{short}{unchecked}{scope}.")
                     elif data.get('start_time',0):
@@ -1768,6 +1886,7 @@ class CephGapScanner:
         affected = defaultdict(set)
         missing = defaultdict(int)
         short_heads = defaultdict(int)
+        check_outcomes = defaultdict(int)
         running_hosts = self.get_other_running_hosts()
         bucket_state = self.get_buckets_state()
 
@@ -1784,6 +1903,10 @@ class CephGapScanner:
                     missing[(bucket_name, kind)] += 1
                 if "short_head" in object_data:
                     short_heads[bucket_name] += 1
+            if short_heads[bucket_name]:
+                for rec in self.read_checks(bucket_name).values():
+                    if rec.get("key") in gap_results[bucket_name]:
+                        check_outcomes[(bucket_name, self.check_outcome(rec))] += 1
 
         out = []
         out.append("# HELP rgw_gap_s3_objects_affected Distinct S3 objects with at least one missing rados object")
@@ -1798,6 +1921,11 @@ class CephGapScanner:
         out.append("# TYPE rgw_gap_short_head_objects gauge")
         for b, n in sorted(short_heads.items()):
             out.append(f'rgw_gap_short_head_objects{{bucket="{esc(b)}"}} {n}')
+        out.append("# HELP rgw_gap_short_head_checks Short heads by the outcome of their last check: repaired, ready ( dry run ), "
+                   "not repairable, failed, no source, not confirmed, gone, skipped or error")
+        out.append("# TYPE rgw_gap_short_head_checks gauge")
+        for (b, o), n in sorted(check_outcomes.items()):
+            out.append(f'rgw_gap_short_head_checks{{bucket="{esc(b)}",outcome="{o}"}} {n}')
         out.append("# HELP rgw_gap_results_mtime_seconds Unix time of the newest recorded gap or short head")
         out.append("# TYPE rgw_gap_results_mtime_seconds gauge")
         out.append(f'rgw_gap_results_mtime_seconds {int(newest)}')
@@ -2003,6 +2131,7 @@ class CephGapScanner:
         self.bucket_short_head_count = 0
         self.bucket_short_head_unchecked = 0
         self.bucket_stat_errors = 0
+        self.repair_pending = []
 
         logger.info("Checking %s via sync state", bucket_name)
         if not self.bucket_needs_scan(bucket_name):
@@ -2024,6 +2153,7 @@ class CephGapScanner:
             if not self.bucket_needs_scan(bucket_name):
                 return None
             self.scan_bucket(bucket_name)
+            self.queue_repairs(bucket_name)
         finally:
             self.release_bucket_lock(bucket_name)
 
@@ -2076,6 +2206,84 @@ class CephGapScanner:
             return rados_object == plain(name)
         return rados_object == f"{bucket_marker}__:{instance}_{name}"
 
+    def start_repairs(self, repairer: "ShortHeadRepairer") -> None:
+        """
+        Check ( and, if the repairer applies them, repair ) the short heads the scan
+        finds, on a thread of their own so the scan never waits for them.  Each
+        bucket's short heads are handed over as one batch when its scan ends, so a
+        tail bucket is listed for the source search once per scanned bucket.
+
+        Args:
+            repairer (ShortHeadRepairer): Confirms, searches and repairs
+        """
+        self.repairer = repairer
+        self.repair_queue = queue.Queue()
+        self.repair_thread = threading.Thread(target=self.repair_worker, name="short-head-repair", daemon=True)
+        self.repair_thread.start()
+
+    def queue_repairs(self, bucket_name: str) -> None:
+        """Hand the short heads found in a bucket's scan to the repair thread."""
+        if self.repair_queue is not None and self.repair_pending:
+            logger.info("Queueing %i short head(s) in %s for checking", len(self.repair_pending), bucket_name)
+            self.repair_queue.put((bucket_name, self.repair_pending))
+        self.repair_pending = []
+
+    def repair_worker(self) -> None:
+        """The repair thread: check one bucket's short heads at a time, and store the results."""
+        while True:
+            item = self.repair_queue.get()
+            if item is None:
+                return
+            bucket_name, items = item
+            try:
+                self.store_checks(bucket_name, self.repairer.process(items))
+            except Exception as e:  # pylint: disable=broad-exception-caught  # keep checking other buckets
+                logger.error("Short head checks for %s failed: %s", bucket_name, e)
+
+    def finish_repairs(self) -> None:
+        """Wait for the repair thread to check every queued bucket, then stop it."""
+        if self.repair_thread is None:
+            return
+        pending = self.repair_queue.qsize()
+        if pending:
+            logger.info("Scan done, waiting for short head checks of %i bucket(s)", pending)
+        self.repair_queue.put(None)
+        self.repair_thread.join()
+        self.repair_thread = None
+        self.repair_queue = None
+
+    def store_checks(self, bucket_name: str, records: List[Dict]) -> None:
+        """
+        Store short head check records in checks.<bucket>, keyed by object name.
+        They are removed with the bucket's results ( e.g. when it is rescanned ).
+        """
+        if records:
+            now = round(time.time(), 3)
+            for rec in records:
+                rec["checked"] = now
+            self.ceph.write_syncpool_omap_multi(f"{self.CHECKS_OBJECT_PREFIX}{bucket_name}",
+                                                {rec["key"]: rec for rec in records})
+
+    def read_checks(self, bucket_name: str) -> Dict[str, Dict]:
+        """The stored short head check records of a bucket, by object name."""
+        checks_object = f"{self.CHECKS_OBJECT_PREFIX}{bucket_name}"
+        if not self.ceph.stat_syncpool_object(checks_object):
+            return {}
+        return {k: v for k, v in self.ceph.read_syncpool_omap_vals(checks_object).items() if isinstance(v, dict)}
+
+    @staticmethod
+    def check_outcome(rec: Dict) -> str:
+        """
+        One word for what became of a short head check, for counts: the repair
+        status if it got that far, else why not.
+        """
+        if "repair" in rec:
+            return rec["repair"]["status"].lower()
+        source = rec.get("source", {}).get("status")
+        if rec.get("status") == "CONFIRMED" and source in ("NOT FOUND", "DAMAGED"):
+            return "no source"
+        return str(rec.get("status", "unknown")).lower()
+
     def check_short_head(self, bucket_name: str, group: Dict) -> None:
         """
         Check one S3 object's head against its tails, once every stat has reported.
@@ -2113,6 +2321,9 @@ class CephGapScanner:
             logger.debug("[SHORT HEAD] s3://%s/%s %s is %i bytes, smaller than tail %s ( %i bytes )",
                          bucket_name, group["object"], head, head_size, tail, tail_size)
             self.add_short_head_entry(bucket_name, group["object"], (head, head_size), (tail, tail_size))
+            if self.repair_queue is not None:
+                self.repair_pending.append((bucket_name, group["object"], {"rados_object": head, "size": head_size,
+                                                                           "tail_object": tail, "tail_size": tail_size}))
 
     def scan_bucket(self, bucket_name: str) -> None:
         """
@@ -2499,6 +2710,504 @@ class CephGapScanner:
 
 # End class CephGapScanner
 
+# Short heads: confirmation, source search and RADOS-level repair ( see ShortHeadRepairer )
+
+def decode_refcount(data: bytes) -> List[str]:
+    """
+    Decode the cls_refcount 'refcount' xattr ( obj_refcount ): the tags of the
+    objects holding a reference.  The trailing NUL RGW adds to each tag is removed;
+    the wildcard ( implicit reference of the original writer ) is ''.
+    """
+    # ENCODE_START header: struct_v ( u8 ), compat ( u8 ), length ( u32 ), then map<string, bool> refs
+    pos = 6
+    (count,) = struct.unpack_from("<I", data, pos)
+    pos += 4
+    tags = []
+    for _ in range(count):
+        (length,) = struct.unpack_from("<I", data, pos)
+        pos += 4
+        tags.append(data[pos:pos + length].decode("utf-8", "replace").rstrip("\0"))
+        pos += length + 1   # + the bool
+    return tags
+
+
+LAYOUT_KEYS = ("obj_size", "max_head_size", "prefix", "rules", "tail_instance", "tail_marker", "etag", "compressed", "encrypted")
+
+
+def data_layout(stat: Dict) -> Dict:
+    """What 'object stat' says about where an object's data is: equal layouts share data."""
+    manifest = stat.get("manifest", {})
+    attrs = stat.get("attrs", {})
+    etag = str(stat.get("etag", "")).strip('"')
+    layout = {"obj_size": int(manifest.get("obj_size", stat.get("size", 0))),
+              "head_size": int(manifest.get("head_size", 0)),
+              "max_head_size": int(manifest.get("max_head_size", 0)),
+              "prefix": manifest.get("prefix", ""),
+              "rules": [rule.get("val", {}) for rule in manifest.get("rules", [])],
+              "tail_instance": manifest.get("tail_instance", ""),
+              "tail_marker": manifest.get("tail_placement", {}).get("bucket", {}).get("marker", ""),
+              "etag": etag,
+              "compressed": "user.rgw.compression" in attrs,
+              "encrypted": any(k.startswith("user.rgw.crypt") for k in attrs)}
+    layout["md5_checkable"] = (len(etag) == 32 and all(c in "0123456789abcdef" for c in etag)
+                               and not layout["compressed"] and not layout["encrypted"]
+                               and len(layout["rules"]) == 1 and not layout["rules"][0].get("start_part_num", 0))
+    return layout
+
+
+class ShortHeadRepairer:
+    """
+    Confirms short heads against the RGW manifest, searches for an intact
+    source, and plans or applies a RADOS-level repair.
+
+    A copy's head holds the same stored bytes as its source's head, so a short
+    head is repaired by writing the first expected_head_size bytes of an intact
+    source's head over its data.  Its xattrs ( manifest, ETag, ACL, metadata ) are
+    kept; the tails, their refcounts and the bucket index are not touched.  The
+    write is guarded by the head's RADOS object version, so an object RGW
+    rewrites meanwhile is never overwritten.
+
+    Uses its own data pool ioctxs: the version check relies on the ioctx's "last
+    version read", which a concurrent scan on a shared ioctx would change.
+    """
+
+    def __init__(self, ceph: CephClusterConnection, repair: bool = False, verify_md5: bool = False) -> None:
+        self.ioctxs = ceph.open_data_ioctxs()
+        self.apply = repair
+        self.verify_md5 = verify_md5
+        self.markers: Dict[str, Optional[str]] = {}
+        self.layouts: Dict[Tuple[str, str], Dict] = {}   # ( bucket, head object ) -> data layout, for repairs
+
+    def close(self) -> None:
+        """Close the repairer's own ioctxs."""
+        for ioctx in self.ioctxs:
+            try:
+                ioctx.close()
+            except Exception:  # pylint: disable=broad-exception-caught  # best effort
+                pass
+        self.ioctxs = []
+
+    def process(self, items: List[Tuple[str, str, Dict]]) -> List[Dict]:
+        """
+        Confirm, search the sources of and plan ( or, with repair, apply ) the
+        repair of a batch of short heads.  Each tail bucket is listed once per batch.
+
+        Args:
+            items: ( bucket, object name as recorded, short_head entry ) for each short head
+
+        Returns:
+            List[Dict]: One result record per short head
+        """
+        records = [self.confirm(bucket, name, short_head) for bucket, name, short_head in items]
+        self.find_sources(records)
+        self.plan_repairs(records)
+        if self.apply:
+            for rec in records:
+                if rec.get("repair", {}).get("status") == "READY":
+                    self.repair(rec, self.verify_md5)
+                    if rec["repair"]["status"] == "REPAIRED":
+                        logger.warning("Repaired short head s3://%s/%s: wrote %i bytes of %s ( %s ) to %s",
+                                       rec["bucket"], rec["object"], rec["repair"]["bytes"], rec["repair"]["source_head"],
+                                       rec["repair"]["source"], rec["repair"]["dest_head"])
+                    else:
+                        logger.error("Repair of short head s3://%s/%s failed: %s", rec["bucket"], rec["object"],
+                                     rec["repair"].get("detail"))
+        return records
+
+    @staticmethod
+    def name_and_version(head_object: str, object_name: str, bucket_marker: str) -> Tuple[str, Optional[str]]:
+        """
+        The S3 name and version of the object whose head is head_object, listed by
+        'bucket radoslist' as object_name: 'name[instance]' is a version, unless the
+        head shows the brackets are part of the name.
+        """
+        name, instance = CephGapScanner.split_object_key(object_name)
+        if instance is None or not CephGapScanner.is_head_object(head_object, object_name, bucket_marker) \
+                or head_object == f"{bucket_marker}_{'_' + object_name if object_name.startswith('_') else object_name}":
+            return object_name, None
+        return name, instance
+
+    @staticmethod
+    def radosgw_admin(args: List[str]) -> Tuple[Optional[Dict], str]:
+        """Run radosgw-admin, returning ( parsed JSON output or None, error text )."""
+        proc = subprocess.run(["radosgw-admin"] + args, capture_output=True, check=False)
+        if proc.returncode != 0:
+            last = (proc.stderr.decode('utf-8', 'replace').strip().splitlines() or [''])[-1]
+            return None, f"radosgw-admin {' '.join(args)} exited with code {proc.returncode}: {last}"
+        try:
+            return json.loads(proc.stdout.decode("utf-8")), ""
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            return None, f"radosgw-admin {' '.join(args)} output is not valid JSON: {e}"
+
+    def locate(self, rados_object: str) -> Optional[rados.Ioctx]:
+        """The data pool ioctx holding an object, or None."""
+        for ioctx in self.ioctxs:
+            try:
+                ioctx.stat(rados_object)
+                return ioctx
+            except rados.ObjectNotFound:
+                continue
+        return None
+
+    def stat(self, rados_object: str) -> Tuple[str, int]:
+        """( "found", size ), ( "missing", 0 ) or ( "error", 0 ), trying each data pool."""
+        for ioctx in self.ioctxs:
+            try:
+                return "found", ioctx.stat(rados_object)[0]
+            except rados.ObjectNotFound:
+                continue
+            except rados.Error as e:
+                logger.error("Stat of %s failed: %s", rados_object, e)
+                return "error", 0
+        return "missing", 0
+
+    def refcount_tags(self, rados_object: str) -> Optional[List[str]]:
+        """The tags holding references to a tail object, or None if they can't be read."""
+        for ioctx in self.ioctxs:
+            try:
+                return decode_refcount(ioctx.get_xattr(rados_object, "refcount"))
+            except rados.ObjectNotFound:
+                continue
+            except rados.NoData:
+                return [""]   # Never shared: only the implicit reference of its writer
+            except (rados.Error, struct.error) as e:
+                logger.error("Unable to read the refcount of %s: %s", rados_object, e)
+                return None
+        return None
+
+    def bucket_marker(self, bucket: str) -> Optional[str]:
+        """The bucket's marker ( cached ), or None if 'bucket stats' fails."""
+        if bucket not in self.markers:
+            stats, err = self.radosgw_admin(["bucket", "stats", f"--bucket={bucket}"])
+            if stats is None:
+                logger.error("%s", err)
+            self.markers[bucket] = stats.get("marker") if stats else None
+        return self.markers[bucket]
+
+    def confirm(self, bucket: str, object_name: str, short_head: Dict) -> Dict:
+        """Check one short head against its manifest.  Returns its result record."""
+        head = short_head["rados_object"]
+        # "key" is the name as recorded ( and listed by 'bucket radoslist' ), "object"
+        # the S3 name, with any version in "version"
+        rec = {"bucket": bucket, "object": object_name, "key": object_name, "head_object": head,
+               "tail_object": short_head.get("tail_object"), "status": "ERROR"}
+
+        state, head_size = self.stat(head)
+        if state == "missing":
+            rec["status"] = "GONE"
+            rec["detail"] = "head object no longer exists"
+            return rec
+        if state == "error":
+            rec["detail"] = "unable to stat the head object"
+            return rec
+        rec["head_size"] = head_size
+
+        marker = self.bucket_marker(bucket)
+        if marker is None:
+            rec["detail"] = "unable to get the bucket marker"
+            return rec
+        name, instance = self.name_and_version(head, object_name, marker)
+        rec["object"] = name
+        if instance:
+            rec["version"] = instance
+        args = ["object", "stat", f"--bucket={bucket}", f"--object={name}"]
+        if instance:
+            args.append(f"--object-version={instance}")
+        stat, err = self.radosgw_admin(args)
+        if stat is None:
+            # The object may have been deleted since the scan, leaving a head to GC.
+            rec["detail"] = err
+            if "No such file or directory" in err:   # ENOENT
+                rec["status"] = "GONE"
+                rec["detail"] = "object no longer exists"
+            else:
+                logger.error("s3://%s/%s: %s", bucket, name, err)
+            return rec
+        if stat.get("tag"):
+            rec["tag"] = stat["tag"]
+        self.layouts[(bucket, head)] = data_layout(stat)
+
+        manifest = stat.get("manifest", {})
+        obj_size = int(manifest.get("obj_size", stat.get("size", 0)))
+        max_head_size = int(manifest.get("max_head_size", 0))
+        rules = manifest.get("rules", [])
+        multipart = any(rule.get("val", {}).get("start_part_num", 0) for rule in rules)
+        rec.update({"obj_size": obj_size, "manifest_head_size": int(manifest.get("head_size", 0)),
+                    "max_head_size": max_head_size})
+        tail_bucket = manifest.get("tail_placement", {}).get("bucket", {})
+        if tail_bucket.get("name"):
+            rec["tail_bucket"] = f"{tail_bucket['tenant']}/{tail_bucket['name']}" if tail_bucket.get("tenant") else tail_bucket["name"]
+            rec["tail_bucket_marker"] = tail_bucket.get("marker", "")
+        else:
+            rec["tail_bucket"], rec["tail_bucket_marker"] = bucket, marker
+
+        if multipart or max_head_size == 0 or obj_size <= max_head_size:
+            rec["status"] = "SKIPPED"
+            rec["detail"] = "multipart" if multipart else "no data in tails"
+            return rec
+
+        expected = min(obj_size, max_head_size)
+        rec["expected_head_size"] = expected
+        if head_size < expected or rec["manifest_head_size"] < expected:
+            rec["status"] = "CONFIRMED"
+            rec["missing_bytes"] = expected - min(head_size, rec["manifest_head_size"])
+        else:
+            rec["status"] = "NOT CONFIRMED"
+            rec["detail"] = "head is complete"
+            return rec
+
+        if rec["tail_object"]:
+            tags = self.refcount_tags(rec["tail_object"])
+            if tags is not None:
+                rec["tail_refs"] = ["(original)" if t == "" else t for t in tags]
+                rec["tail_refs_other"] = [t for t in rec["tail_refs"] if t != rec.get("tag")]
+        return rec
+
+    @staticmethod
+    def list_tail_holders(bucket: str, marker: str, tails: set) -> Tuple[Dict[str, List[Tuple[str, str]]], int]:
+        """
+        List a bucket ( 'bucket radoslist' ) for the objects using any of the given
+        tail objects.  'bucket radoslist' lists each object's RADOS objects together.
+
+        Returns:
+            ( { tail: [ ( object name, head RADOS object ) ] }, radosgw-admin exit code )
+        """
+        holders: Dict[str, List[Tuple[str, str]]] = {t: [] for t in tails}
+        group_name, group_heads, group_hits = None, [], []
+        cmd = ["radosgw-admin", "bucket", "radoslist", f"--bucket={bucket}", f"--rgw-obj-fs={CephGapScanner.FIELD_SEPARATOR}"]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8") as brl:
+            for line in brl.stdout:
+                fields = line.rstrip("\r\n").split(CephGapScanner.FIELD_SEPARATOR)
+                if len(fields) < 3:
+                    continue
+                if fields[2] != group_name:
+                    for tail in group_hits:
+                        holders[tail].extend((group_name, h) for h in group_heads)
+                    group_name, group_heads, group_hits = fields[2], [], []
+                if CephGapScanner.is_head_object(fields[0], fields[2], marker):
+                    group_heads.append(fields[0])
+                elif fields[0] in tails:
+                    group_hits.append(fields[0])
+            for tail in group_hits:
+                holders[tail].extend((group_name, h) for h in group_heads)
+        return holders, brl.returncode
+
+    def find_sources(self, records: List[Dict]) -> None:
+        """
+        For CONFIRMED records, list each tail bucket once for other objects sharing
+        the recorded tail object, and stat their heads.
+        """
+        by_bucket: Dict[str, List[Dict]] = {}
+        for rec in records:
+            if rec["status"] == "CONFIRMED":
+                if not rec.get("tail_object"):
+                    rec["source"] = {"status": "SKIPPED"}
+                else:
+                    by_bucket.setdefault(rec["tail_bucket"], []).append(rec)
+
+        for tail_bucket, recs in by_bucket.items():
+            wanted: Dict[str, List[Dict]] = {}   # Several copies can share one tail
+            for rec in recs:
+                wanted.setdefault(rec["tail_object"], []).append(rec)
+            marker = recs[0]["tail_bucket_marker"] or self.bucket_marker(tail_bucket) or ""
+            logger.info("Listing bucket %s for the sources of %i object(s)", tail_bucket, len(recs))
+            holders, returncode = self.list_tail_holders(tail_bucket, marker, set(wanted))
+            if returncode != 0:
+                msg = f"'bucket radoslist' of {tail_bucket} exited with code {returncode}"
+                logger.error("%s", msg)
+                for rec in recs:
+                    rec["source"] = {"status": "ERROR", "detail": msg}
+                continue
+
+            for tail, rec in ((tail, rec) for tail, tail_recs in wanted.items() for rec in tail_recs):
+                intact, damaged = [], []
+                for holder_name, holder_head in holders[tail]:
+                    if tail_bucket == rec["bucket"] and holder_head == rec["head_object"]:
+                        continue   # The short head object itself
+                    state, size = self.stat(holder_head)
+                    name, instance = self.name_and_version(holder_head, holder_name, marker)
+                    entry = {"object": f"s3://{tail_bucket}/{name}", "bucket": tail_bucket, "key": name,
+                             "head_object": holder_head, "head_size": size}
+                    if instance:
+                        entry["version"] = instance
+                    if state == "found" and size >= rec["expected_head_size"]:
+                        intact.append(entry)
+                    else:
+                        damaged.append(entry)
+                if intact:
+                    rec["source"] = {"status": "INTACT", "objects": intact, "short_copies": damaged}
+                elif damaged:
+                    rec["source"] = {"status": "DAMAGED", "short_copies": damaged}
+                else:
+                    rec["source"] = {"status": "NOT FOUND"}
+
+
+    def plan_repairs(self, records: List[Dict]) -> None:
+        """
+        For each CONFIRMED short head with an INTACT source, decide whether it can be
+        repaired at the RADOS level, and from which source.  Sets rec["repair"].
+        """
+        for rec in records:
+            if rec["status"] != "CONFIRMED" or rec.get("source", {}).get("status") != "INTACT":
+                continue
+            layout = self.layouts.get((rec["bucket"], rec["head_object"]))
+            expected = rec["expected_head_size"]
+            repair = {"status": "NOT REPAIRABLE", "dest_head": rec["head_object"], "bytes": expected}
+            rec["repair"] = repair
+            if layout is None:
+                repair["detail"] = "no manifest"
+                continue
+            if layout["encrypted"]:
+                repair["detail"] = "encrypted object"
+                continue
+            if layout["head_size"] < expected:
+                repair["detail"] = (f"the manifest records a {layout['head_size']} byte head: "
+                                    "a RADOS write can't fix that, re-copy the object through RGW")
+                continue
+            reasons = []
+            for src in rec["source"]["objects"]:
+                if src["head_size"] < expected:
+                    reasons.append(f"{src['object']}: head {src['head_size']} bytes")
+                    continue
+                args = ["object", "stat", f"--bucket={src['bucket']}", f"--object={src['key']}"]
+                if src.get("version"):
+                    args.append(f"--object-version={src['version']}")
+                stat, err = self.radosgw_admin(args)
+                if stat is None:
+                    reasons.append(f"{src['object']}: {err}")
+                    continue
+                differs = [k for k in LAYOUT_KEYS if data_layout(stat)[k] != layout[k]]
+                if differs:
+                    reasons.append(f"{src['object']}: different {', '.join(differs)}")
+                    continue
+                repair.update({"status": "READY", "source": src["object"], "source_head": src["head_object"],
+                               "md5_checkable": layout["md5_checkable"]})
+                if src.get("version"):
+                    repair["source_version"] = src["version"]
+                repair.pop("detail", None)
+                break
+            else:
+                repair["detail"] = "no intact source with the same data: " + "; ".join(reasons)
+
+    def object_md5(self, head_data: bytes, layout: Dict) -> Optional[str]:
+        """
+        MD5 of a single-part object's data, read from RADOS: head_data, then each
+        tail stripe ( '<tail marker>__shadow[:<tail instance>]_<prefix><n>' ).
+        None if a tail can't be read or is shorter than the manifest says.
+        """
+        md5 = hashlib.md5(head_data)
+        rule = layout["rules"][0]
+        stripe = int(rule.get("stripe_max_size", 0))
+        offset, n = int(rule.get("start_ofs", layout["max_head_size"])), 1
+        if stripe <= 0 or len(head_data) != offset:
+            return None
+        ns = "shadow" + (f":{layout['tail_instance']}" if layout["tail_instance"] else "")
+        while offset < layout["obj_size"]:
+            tail = f"{layout['tail_marker']}__{ns}_{layout['prefix']}{n}"
+            length = min(stripe, layout["obj_size"] - offset)
+            ioctx = self.locate(tail)
+            if ioctx is None:
+                logger.error("Tail %s not found", tail)
+                return None
+            data = ioctx.read(tail, length, 0)
+            if len(data) != length:
+                logger.error("Tail %s holds %i bytes, %i expected", tail, len(data), length)
+                return None
+            md5.update(data)
+            offset += length
+            n += 1
+        return md5.hexdigest()
+
+    def repair(self, rec: Dict, verify_md5: bool) -> None:
+        """Write a READY repair, guarded by the head's RADOS object version, and check it."""
+        repair = rec["repair"]
+        layout = self.layouts[(rec["bucket"], rec["head_object"])]
+        expected = repair["bytes"]
+        dest, source = repair["dest_head"], repair["source_head"]
+        repair["status"] = "FAILED"
+        src_io, dst_io = self.locate(source), self.locate(dest)
+        if src_io is None or dst_io is None:
+            repair["detail"] = f"{'source' if src_io is None else 'damaged'} head no longer exists"
+            return
+        data = src_io.read(source, expected, 0)
+        if len(data) != expected:
+            repair["detail"] = f"source head now holds {len(data)} bytes"
+            return
+        if verify_md5:
+            if not layout["md5_checkable"]:
+                repair["md5"] = "not applicable"
+            elif self.object_md5(data, layout) != layout["etag"]:
+                repair["detail"] = "the source's data does not match its ETag ( MD5 ): not written"
+                return
+            else:
+                repair["md5"] = "source verified"
+
+        # Read the damaged head ( for its version ) and check it is still the one checked.
+        current = dst_io.read(dest, expected + 1, 0)
+        version = dst_io.get_last_version()
+        if len(current) != rec["head_size"]:
+            repair["detail"] = f"damaged head now holds {len(current)} bytes ( {rec['head_size']} when checked ): not written"
+            return
+        if current != data[:len(current)]:
+            repair["detail"] = "damaged head's data differs from the source's: not written"
+            return
+        with rados.WriteOpCtx() as op:
+            op.assert_version(version)
+            op.write_full(data)
+            try:
+                dst_io.operate_write_op(op, dest)
+            except rados.Error as e:
+                repair["detail"] = f"object changed since it was checked, not written ( {e} )"
+                return
+        written = dst_io.read(dest, expected + 1, 0)
+        if written != data:
+            repair["detail"] = f"read back {len(written)} bytes that do not match what was written"
+            return
+        if verify_md5 and layout["md5_checkable"]:
+            if self.object_md5(written, layout) != layout["etag"]:
+                repair["detail"] = "written, but the object's data does not match its ETag ( MD5 )"
+                return
+            repair["md5"] = "verified"
+        repair["status"] = "REPAIRED"
+
+
+def format_short_head_check(rec: Dict) -> str:
+    """One line describing a ShortHeadRepairer record ( without the object's name )."""
+    line = rec['status']
+    if rec["status"] in ("CONFIRMED", "NOT CONFIRMED"):
+        line += f" head {rec['head_size']} of {rec['expected_head_size']} bytes" \
+                f" (manifest head_size {rec['manifest_head_size']}, obj_size {rec['obj_size']})"
+    elif rec.get("detail"):
+        line += f" ({rec['detail']})"
+    if "tail_refs" in rec:
+        line += f"; tail refs: {len(rec['tail_refs'])} ({len(rec['tail_refs_other'])} other" \
+                f"{', incl. original' if '(original)' in rec['tail_refs'] else ''})"
+    source = rec.get("source")
+    if source:
+        line += f"; source: {source['status']}"
+        if source.get("objects"):
+            line += " " + " ".join(s["object"] + (f" (version {s['version']})" if s.get("version") else "")
+                                   for s in source["objects"])
+        if source.get("short_copies"):
+            line += f" (+{len(source['short_copies'])} short cop{'y' if len(source['short_copies']) == 1 else 'ies'})"
+        if source.get("detail"):
+            line += f" ({source['detail']})"
+    repair = rec.get("repair")
+    if repair:
+        line += f"; repair: {repair['status']}"
+        if repair["status"] == "READY":
+            line += f", would write {repair['bytes']} bytes from {repair['source']}" + \
+                    (f" (version {repair['source_version']})" if repair.get("source_version") else "") + \
+                    f" head {repair['source_head']} to {repair['dest_head']}"
+        elif repair["status"] == "REPAIRED":
+            line += f", {repair['bytes']} bytes from {repair['source']}"
+        if repair.get("md5"):
+            line += f" (MD5 {repair['md5']})"
+        if repair.get("detail"):
+            line += f" ({repair['detail']})"
+    return line
+
+
 def main() -> None:
     """
     Main entry point for the rgw-gap-list tool.
@@ -2546,7 +3255,30 @@ def main() -> None:
     parser.add_argument("-j", "--json",  default = False, action="store_true", help="Use JSON format for bucket scrub metadata report. Only considered with -g, -r and -x")
     parser.add_argument("-v", "--verbosity", default = 0, action="count", help="Optional: Verbosity level, multiple -v's are supported for higher verbosity, example: -vvv")
     parser.add_argument("-x", "--verify", default = False, action="store_true", help="Used to verify the results from a prior run: missing objects are stat'd again, and short heads re-checked.")
+    parser.add_argument("--source-search", default = False, action="store_true",
+                        help="With -x: confirm each short head against the RGW manifest, search the bucket holding its tails for an "
+                             "intact source, and plan its repair ( dry run: nothing is written ).  One 'bucket radoslist' per tail bucket")
+    parser.add_argument("--repair", default = False, action="store_true",
+                        help="Repair short heads at the RADOS level: as --source-search, then write the first expected_head_size bytes "
+                             "of an intact source's head over the damaged head's data.  With -x, repairs the stored results; while "
+                             "scanning ( requires --yes-i-really-really-mean-it ), repairs what the scan finds, on a separate thread")
+    parser.add_argument("--verify-md5", default = False, action="store_true",
+                        help="With --repair: read whole objects from RADOS and check their MD5 against the ETag, the source before "
+                             "writing and the repaired object after ( single-part, uncompressed, unencrypted objects )")
+    parser.add_argument("--yes-i-really-really-mean-it", default = False, action="store_true",
+                        help="Confirm --repair while scanning: short heads are repaired without review")
     args = parser.parse_args()
+
+    if args.promexport or args.gaps or args.report or args.delete:
+        if args.source_search or args.repair:
+            parser.error("--source-search and --repair are used with -x ( or --repair with a scan ), not with -g, -r, -d or --promexport")
+    if args.source_search and not args.verify:
+        parser.error("--source-search is used with -x ( a scan with --repair always searches )")
+    if args.verify_md5 and not args.repair:
+        parser.error("--verify-md5 is only used with --repair")
+    if args.repair and not args.verify and not args.yes_i_really_really_mean_it:
+        parser.error("--repair while scanning writes to S3 objects' data without review.  Review first with "
+                     "'-x --source-search', repair with '-x --repair', or add --yes-i-really-really-mean-it")
 
     debug_level = min([len(LOG_LEVELS)-1,args.verbosity])
 
@@ -2605,6 +3337,10 @@ def main() -> None:
             scanner.match = args.match
             scanner.max_age = max(0,int(args.maxage))
             scanner.json = args.json
+            repairer = None
+            if args.repair or args.source_search:
+                repairer = ShortHeadRepairer(ceph, repair=args.repair, verify_md5=args.verify_md5)
+                scanner.repairer = repairer
             try:
                 if args.promexport:
                     scanner.prometheus_exporter()
@@ -2619,11 +3355,20 @@ def main() -> None:
                 elif args.verify:
                     scanner.generate_gap_list(bucket_list = bucket_list, exclude_bucket_list = exclude_bucket_list, verify=True)
                 else:
+                    if repairer is not None:
+                        logger.warning("Short heads found will be repaired ( --repair --yes-i-really-really-mean-it )")
+                        scanner.start_repairs(repairer)
                     scanner.process_list(bucket_list = bucket_list, exclude_bucket_list = exclude_bucket_list)
+                    # Only after a normal finish: a signal or error exits without waiting
+                    # ( a repair's write is a single atomic RADOS op )
+                    scanner.finish_repairs()
             except BrokenPipeError:
                 # Redirect stdout to /dev/null to avoid a second BrokenPipeError at exit
                 devnull = os.open(os.devnull, os.O_WRONLY)
                 os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                if repairer is not None:
+                    repairer.close()
 
 
 if __name__ == "__main__":

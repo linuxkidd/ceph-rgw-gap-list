@@ -10,7 +10,7 @@ The `rgw-gap-list` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
-Current version: **5.7** (see the change log at the top of `usr/bin/rgw-gap-list`).
+Current version: **5.8** (see the change log at the top of `usr/bin/rgw-gap-list`).
 
 ## How It Works
 
@@ -33,7 +33,7 @@ All instances should run the same version: older versions do not take the locks.
 
 - `-r` shows each running process (progress, queue depth, current objects/s) and each bucket's state: completed (with scan duration and whole-bucket objects/s), FAILED (with the reason), or started but not completed.
 - `-g` lists the recorded gaps; `-x` re-checks them against RADOS and lists those still missing, warning about any that could not be checked.
-- `--promexport` prints Prometheus metrics: gap counts per bucket and kind, short heads per bucket, bucket scan states, last completion time, and active hosts / processes.
+- `--promexport` prints Prometheus metrics: gap counts per bucket and kind, short heads per bucket and their check outcomes, bucket scan states, last completion time, and active hosts / processes.
 - `-j` switches `-g`, `-r` and `-x` to JSON output.
 
 ## Short Head Detection (CopyObject Truncation)
@@ -48,27 +48,28 @@ During its scan, `rgw-gap-list` compares each single-part object's head with its
 - `-r` shows the count per bucket. Objects that could not be checked (a missing or failed stat) are counted as unchecked. Each version in a versioned bucket is checked on its own, and is reported as `<object>[<version id>]`, as `bucket radoslist` lists it.
 - `--promexport` exports `rgw_gap_short_head_objects` per bucket.
 
-`rgw-short-head-verify` confirms each one and looks for an intact copy of the data:
+`-x --source-search` confirms each one and looks for an intact copy of the data. It writes nothing:
 
 ```bash
-rgw-gap-list -g -j | rgw-short-head-verify
-rgw-gap-list -x -j | rgw-short-head-verify -j > short-heads.json
+rgw-gap-list -x --source-search
+rgw-gap-list -x --source-search -j > short-heads.json
 ```
 
 - It reads the object's manifest (`radosgw-admin object stat`): a head smaller than `min(obj_size, max_head_size)` is **CONFIRMED**. It also reports **NOT CONFIRMED** (head complete), **GONE** (object deleted), **SKIPPED** (multipart, or no data in tails) and **ERROR**.
 - It decodes the tail's `refcount` xattr: the tags of every object still sharing the tails. `(original)` is the implicit reference of the object that first wrote them.
-- It lists the bucket that owns the tails once (`bucket radoslist`) for other objects sharing them, and stats their heads. **INTACT** names an object with a complete head, from which the data can be restored. **DAMAGED** means only other short copies share the tails. **NOT FOUND** means the source is gone, as after a rename. `--no-source` skips this search.
+- It lists the bucket that owns the tails once (`bucket radoslist`) for other objects sharing them, and stats their heads. **INTACT** names an object with a complete head, from which the data can be restored. **DAMAGED** means only other short copies share the tails. **NOT FOUND** means the source is gone, as after a rename.
+- Each result is printed under its short head (`  check <time>: CONFIRMED head ...; source: INTACT ...; repair: READY ...`), and stored with the bucket's results: `-g` shows the last check of each short head, and `-r` and `--promexport` (`rgw_gap_short_head_checks`) count their outcomes. The stored checks are removed when the bucket is rescanned, and by `-d`.
 
 On an affected version, set `rgw_get_obj_max_req_size` to at least `rgw_max_chunk_size` to stop new damage.
 
 ### Repairing short heads (RADOS level)
 
-A copy's head holds the same stored bytes as its source's head, so `rgw-short-head-verify` can repair a short head without S3 access: it writes the first `expected_head_size` bytes of an INTACT source's head over the damaged head's data. The head's xattrs (manifest, ETag, ACL, metadata) are kept, and the tails, their refcounts and the bucket index are not touched.
+A copy's head holds the same stored bytes as its source's head, so `rgw-gap-list` can repair a short head without S3 access: it writes the first `expected_head_size` bytes of an INTACT source's head over the damaged head's data. The head's xattrs (manifest, ETag, ACL, metadata) are kept, and the tails, their refcounts and the bucket index are not touched.
 
 ```bash
-rgw-gap-list -g -j | rgw-short-head-verify                            # dry run: shows each planned repair
-rgw-gap-list -g -j | rgw-short-head-verify --repair --verify-md5      # writes them
-rgw-gap-list -x                                                       # repaired objects are dropped
+rgw-gap-list -x --source-search                 # dry run: shows each planned repair
+rgw-gap-list -x --repair --verify-md5           # writes them
+rgw-gap-list -x                                 # repaired objects are dropped
 ```
 
 - Every confirmed short head with an INTACT source is planned as **READY** (showing the source and the exact write) or **NOT REPAIRABLE**, with the reason:
@@ -78,7 +79,18 @@ rgw-gap-list -x                                                       # repaired
 - Nothing is written without `--repair`. Before writing, the damaged head is read again and must be unchanged: same size, and its data a prefix of the source's.
 - The write is guarded by the head's RADOS object version, so an object RGW rewrites in the meantime is never overwritten (**FAILED**, not written). The head is read back after the write (**REPAIRED**).
 - `--verify-md5` reads each whole object (head and tails) from RADOS and checks its MD5 against the ETag: the source before writing, and the repaired object after. This applies to single-part objects without compression or encryption, and reads all their data.
+- Each repair is logged at WARNING (shown with `-v`), and stored with the bucket's results like any check.
 - Fix the configuration first. In a multisite configuration a RADOS write is not logged for sync, so check each zone on its own.
+
+#### Repairing while scanning
+
+A scan can repair what it finds, without review, so it also needs `--yes-i-really-really-mean-it`:
+
+```bash
+rgw-gap-list --repair --yes-i-really-really-mean-it [--verify-md5]
+```
+
+When a bucket's scan ends, its short heads are handed to a separate thread, which checks, searches and repairs them as above while the scan moves on to the next bucket. The scan never waits for it, and the source search lists each tail bucket once per scanned bucket. At the end, the process waits for the thread to finish the queued buckets. If it is stopped (a signal), queued buckets are left unchecked: run `-x --repair` for them.
 
 ## Systemd Unit Files
 
@@ -151,6 +163,9 @@ The available options include (see `rgw-gap-list --help` or `man rgw-gap-list` f
 - `-r`: Generate bucket scrub metadata report
 - `-g`: Dump gap results from RADOS object contents
 - `-x`: Verify the stored gap results against RADOS and dump those still missing
+- `--source-search`: With `-x`, confirm short heads, find their sources and plan their repair (dry run)
+- `--repair`: With `-x`, also repair them; while scanning, repair what the scan finds (requires `--yes-i-really-really-mean-it`)
+- `--verify-md5`: With `--repair`, check the MD5 of the source before writing and the repaired object after
 - `-j`: JSON output for `-g`, `-r` and `-x`
 - `--promexport`: Print Prometheus metrics
 - `-d`: Remove all sync, results and leftover lock objects (refused while other processes are active)
@@ -170,7 +185,7 @@ The timer can be customized by modifying the `OnCalendar` directive in the `.tim
 
 - Ceph RGW environment with proper access credentials (by default `client.admin`)
 - Python 3 with the Ceph `rados` bindings (e.g. `python3-rados`), and `radosgw-admin` in the `PATH`
-- Scripts (`rgw-gap-list`, and optionally `rgw-short-head-verify` and `rgw-gap-verify-versioned.sh`) installed in `/usr/bin/`. **Note:** Ceph's `ceph-common` package ships an older shell script with the same path (`/usr/bin/rgw-gap-list`); installing this tool replaces it, and a `ceph-common` update or reinstall may silently restore the packaged script, so re-check `/usr/bin/rgw-gap-list` after Ceph package updates.
+- Scripts (`rgw-gap-list`, and optionally `rgw-gap-verify-versioned.sh`) installed in `/usr/bin/`. **Note:** Ceph's `ceph-common` package ships an older shell script with the same path (`/usr/bin/rgw-gap-list`); installing this tool replaces it, and a `ceph-common` update or reinstall may silently restore the packaged script, so re-check `/usr/bin/rgw-gap-list` after Ceph package updates.
 - Systemd service manager
 
 ## Notes
