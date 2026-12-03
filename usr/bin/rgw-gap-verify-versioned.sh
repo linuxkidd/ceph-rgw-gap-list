@@ -29,8 +29,12 @@
 #   "Unverified (radosgw-admin error): " and the error goes to stderr.
 # - All other lines ( e.g. the summary and warnings ) are passed through.
 #
-# The instance (version id) is taken from the RADOS object name: a version head
-# is named "<bucket marker>__:<instance>_<object name>".
+# The instance (version id) and the object name are taken from the RADOS object
+# name: a version head is named "<bucket marker>__:<instance>_<object name>".
+#
+# rgw-gap-list 5.9 and later no longer record delete marker heads as gaps, and
+# '-x' drops those recorded by earlier versions, so this script is only needed
+# for results of earlier versions read with '-g'.
 #
 # Requires: radosgw-admin, jq.
 
@@ -101,9 +105,13 @@ while IFS= read -r line; do
 
     case "$key" in
         _:*)
-            # Version head: "_:<instance>_<name>" ( instances never contain "_" )
+            # Version head: "_:<instance>_<name>" ( instances never contain "_" ).  The
+            # name is taken from it: the object field may be "name" or "name[instance]".
+            # The index escapes a name starting with "_" with one more "_".
             instance="${key#_:}"; instance="${instance%%_*}"
-            if ! state=$(index_state "$bucket" "$object" "$instance"); then
+            index_name="${key#"_:${instance}_"}"
+            [[ "$index_name" == _* ]] && index_name="_${index_name}"
+            if ! state=$(index_state "$bucket" "$index_name" "$instance"); then
                 echo "rgw-gap-verify-versioned: 'bi list' failed for s3://${bucket}/${object}" >&2
                 printf 'Unverified (radosgw-admin error): %s\n' "$line"
                 continue

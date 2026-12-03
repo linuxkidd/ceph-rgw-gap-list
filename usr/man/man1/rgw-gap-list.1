@@ -1,4 +1,4 @@
-.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 5.8" "User Commands"
+.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 5.9" "User Commands"
 .SH NAME
 rgw-gap-list \- Ceph RGW bucket gap detection and consistency checking tool
 .SH SYNOPSIS
@@ -8,6 +8,8 @@ rgw-gap-list \- Ceph RGW bucket gap detection and consistency checking tool
 The \fBrgw-gap-list\fR tool is designed to identify gaps in Ceph RGW (RADOS Gateway) bucket data, perform consistency checks across buckets, and generate reports on bucket scrub metadata. It supports multi-run/multi-host environments for large-scale deployments.
 .PP
 This tool helps maintain data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets. It can operate on all buckets or specific buckets, with options to exclude certain buckets from processing.
+.PP
+The head of an object whose name starts with \fB_\fR is stat'd with its RADOS locator (\fI<marker>_<name>\fR). RADOS objects that \fBbucket radoslist\fR lists but RGW never creates (the head of a delete marker; for a versioned object whose name starts with \fB_\fR, its OLH under the index's escaped name) are not recorded as gaps once confirmed, and \fB\-x\fR drops any that earlier versions recorded.
 .SH OPTIONS
 .TP
 \fB\-h, \-\-help\fR
