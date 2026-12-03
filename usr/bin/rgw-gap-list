@@ -9,11 +9,14 @@ Version: 6.0
 v6.0: Repeated data ( issue #16 ) replaces the data check of 5.7 / 5.8,
         which was based on a misreading of the CopyObject bug.  The damaged
         copy keeps the source's size and ETag, but from
-        rgw_get_obj_max_req_size bytes on its data repeats the first
-        rgw_get_obj_max_req_size bytes ( seen on 20.2.1 with rgw_max_chunk_size
-        16M and rgw_get_obj_max_req_size 4M, for single-part objects larger
-        than 4M ).  Only the head RADOS object is damaged: the tails of an
-        object larger than rgw_max_chunk_size are not affected.
+        rgw_get_obj_max_req_size bytes on the data of its head RADOS object
+        repeats the first rgw_get_obj_max_req_size bytes ( seen on 20.2.1 with
+        rgw_max_chunk_size 16M and rgw_get_obj_max_req_size 4M ).  The cause
+        is DataProcessorFilter::handle_data ( rgw_op.h ) ignoring bl_ofs, fixed
+        upstream in dfdbb84a19c.  It damages single-part objects of up to
+        rgw_max_chunk_size; a larger one only when the copy rewrites its data
+        ( other placement / pool, encryption, compression ), and then only
+        its head: tails are never damaged.
       - '--check-repeat' ( opt-in, it reads data ): while scanning, each
         single-part object whose head is larger than the period has 64 KiB read
         at 0 and at the period; only if those match is the head checked for

@@ -40,7 +40,16 @@ All instances should run the same version: older versions do not take the locks.
 
 ## Repeated Data Detection (CopyObject Damage, issue #16)
 
-On some Ceph versions an S3 CopyObject writes a damaged copy: from `rgw_get_obj_max_req_size` bytes on (the **period**, 4 MiB by default), its data repeats its first period bytes over and over. For a 10 MiB source the copy is `src[0:4M] + src[0:4M] + src[0:2M]`. The copy keeps the source's size and ETag, its head RADOS object is full size, and RGW serves the wrong data without an error (a client that checks a checksum stored at upload, such as a recent AWS CLI, fails the GET). It was seen on Ceph 20.2.1 with `rgw_max_chunk_size` 16M and `rgw_get_obj_max_req_size` 4M, for single-part objects larger than 4 MiB (a copy onto itself damages the original). Only the head RADOS object (the first `rgw_max_chunk_size` bytes) is damaged: the repeat starts at the period and ends with the head. The tail RADOS objects of an object larger than `rgw_max_chunk_size` are not affected. Check the RGW versions your cluster runs, and has run, against the Ceph release notes and tracker.
+On some Ceph versions an S3 CopyObject writes a damaged copy: from `rgw_get_obj_max_req_size` bytes on (the **period**, 4 MiB by default), the data of its head RADOS object repeats its first period bytes over and over. For a 10 MiB source, with `rgw_max_chunk_size` 16M, the copy is `src[0:4M] + src[0:4M] + src[0:2M]`. The copy keeps the source's size and ETag, and RGW serves the wrong data without an error (a client that checks a checksum stored at upload, such as a recent AWS CLI, fails the GET). It was seen on Ceph 20.2.1 with `rgw_max_chunk_size` 16M and `rgw_get_obj_max_req_size` 4M.
+
+The cause is `DataProcessorFilter::handle_data` (`src/rgw/rgw_op.h`), which copied each read from the start of its buffer (`bl.begin()`) instead of from its offset in it (`bl.begin(bl_ofs)`). It was fixed upstream in Ceph commit dfdbb84a19c. A copy that goes through this filter reads the source's head from a single prefetched buffer, `rgw_get_obj_max_req_size` bytes at a time, so each read after the first copies the first period again. Tail RADOS objects are read into buffers of their own and are never damaged. So:
+
+- Damage needs `rgw_max_chunk_size` larger than `rgw_get_obj_max_req_size`. With both at their 4M default, no head is larger than the period.
+- A single-part object larger than the period and no larger than `rgw_max_chunk_size` (all head, no tail) is damaged from the period to its end. A copy onto itself damages the original.
+- A larger single-part object (a head and tails) is normally copied by copying its head directly and sharing its tails, and is not damaged. Only when the copy has to rewrite the data (another placement rule, storage class or data pool; encryption or compression applied by the copy; a source without a tail tag) is its head damaged, from the period to `rgw_max_chunk_size`. Its tails are not.
+- Multipart objects are not affected: their head holds no data.
+
+Check the RGW versions your cluster runs, and has run, against the Ceph release notes and tracker.
 
 The check reads data, so it is opt-in:
 
@@ -51,7 +60,7 @@ rgw-gap-list --check-repeat --rgw_get_obj_max_req_size 4M
 
 - Each single-part object whose head is larger than the period is checked on separate threads while the scan goes on. 64 KiB is read at offset 0 and at the period. If they differ (nearly every object), the object is fine. Only if they match is the head checked: every period-sized block of the head must repeat the first. Then the whole object (head and any tails) is hashed, and its MD5 must differ from the ETag. The tails are read only because the ETag covers them; they are not damaged. Data that repeats by itself (such as zeros) matches its ETag and is not reported. The ETag is read again afterwards, so an object rewritten meanwhile is never reported.
 - `--rgw_get_obj_max_req_size` sets the period. If the cluster's value has since been changed (for example as a workaround), give the value the copies were made with.
-- Compressed and encrypted objects (including SSE-C) can't be checked from RADOS, because their stored data is not the object's data. Multipart objects are not affected.
+- Compressed and encrypted objects (including SSE-C) can't be checked from RADOS, because their stored data is not the object's data.
 - `-g` lists damaged objects as `s3://<bucket>/<object> REPEATED DATA <head> <size> period <period>`, and `-x` checks them again (dropping those whose data now matches the ETag, or that are gone).
 - `-r` shows, per bucket scanned with `--check-repeat`, how many objects were found and how many were checked (and any that couldn't be read). Each version in a versioned bucket is checked on its own, and is reported as `<object>[<version id>]`.
 - `--promexport` exports `rgw_gap_repeated_data_objects` per bucket.

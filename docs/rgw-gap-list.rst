@@ -193,13 +193,28 @@ Repeated data
 =============
 
 On some Ceph versions an S3 CopyObject writes a damaged copy: from
-``rgw_get_obj_max_req_size`` bytes on ( the period, 4 MiB by default ), its
-data repeats its first period bytes over and over, while it keeps the source's
-size and ETag.  It was seen on Ceph 20.2.1 with ``rgw_max_chunk_size`` 16M and
-``rgw_get_obj_max_req_size`` 4M, for single-part objects larger than 4 MiB.
-Only the head RADOS object ( the first ``rgw_max_chunk_size`` bytes ) is
-damaged; the tail RADOS objects of a larger object are not affected.  Check the RGW versions the cluster runs, and has run,
-against the Ceph release notes and tracker.
+``rgw_get_obj_max_req_size`` bytes on ( the period, 4 MiB by default ), the
+data of its head RADOS object repeats its first period bytes over and over,
+while it keeps the source's size and ETag.  It was seen on Ceph 20.2.1 with
+``rgw_max_chunk_size`` 16M and ``rgw_get_obj_max_req_size`` 4M.
+
+The cause is ``DataProcessorFilter::handle_data`` ( ``src/rgw/rgw_op.h`` ),
+which copied each read from the start of its buffer instead of from its offset
+in it ( fixed upstream in Ceph commit dfdbb84a19c ).  A copy that goes through
+it reads the source's head from one prefetched buffer, a period at a time, so
+each read after the first copies the first period again; tails are read into
+buffers of their own and are never damaged.  Damage needs
+``rgw_max_chunk_size`` larger than ``rgw_get_obj_max_req_size``.  A
+single-part object larger than the period and no larger than
+``rgw_max_chunk_size`` ( no tail ) is damaged from the period to its end; a
+copy onto itself damages the original.  A larger single-part object is
+normally copied by copying its head directly and sharing its tails, and is not
+damaged; only when the copy has to rewrite the data ( another placement rule,
+storage class or data pool; encryption or compression applied by the copy; a
+source without a tail tag ) is its head damaged, from the period to
+``rgw_max_chunk_size``.  Multipart objects are not affected.  Check the RGW
+versions the cluster runs, and has run, against the Ceph release notes and
+tracker.
 
 With --check-repeat, each single-part object whose head is larger than the
 period has 64 KiB read at offset 0 and at the period; only if those match is
