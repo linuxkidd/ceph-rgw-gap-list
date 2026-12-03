@@ -1,4 +1,4 @@
-.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 5.7" "User Commands"
+.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 5.8" "User Commands"
 .SH NAME
 rgw-gap-list \- Ceph RGW bucket gap detection and consistency checking tool
 .SH SYNOPSIS
@@ -57,7 +57,7 @@ What namespace to use for sync / results objects. Default: rgw-gap-list.
 Bucket Data Pool(s), default 'default.rgw.buckets.data default.rgw.buckets.non-ec', quoted space separated list is supported. An empty value means the default.
 .TP
 \fB\-\-promexport\fR
-Prometheus Export: gap counts per bucket and kind, short heads per bucket (\fBrgw_gap_short_head_objects\fR), bucket scan states, last completion time, and active hosts / processes.  All other processing and output options are ignored if this flag is specified.
+Prometheus Export: gap counts per bucket and kind, short heads per bucket (\fBrgw_gap_short_head_objects\fR) and the outcomes of their last check (\fBrgw_gap_short_head_checks\fR), bucket scan states, last completion time, and active hosts / processes.  All other processing and output options are ignored if this flag is specified.
 .TP
 \fB\-s SYNCPOOL, \-\-syncpool SYNCPOOL\fR
 Synchronization / Queuing pool for the script to use, default 'default.rgw.buckets.index'.
@@ -73,13 +73,37 @@ Optional: Verbosity level, multiple -v's are supported for higher verbosity, exa
 .TP
 \fB\-x, \-\-verify\fR
 Used to verify the results from a prior run. Objects that now exist are dropped from the output; objects that could not be checked (RADOS errors other than "not found") stay listed and are counted in a warning (\fBverify_errors\fR in JSON output). Short heads are stat'd again: those now complete or gone are dropped (\fBshort_heads_fixed\fR in JSON output).
+.TP
+\fB\-\-source\-search\fR
+With \fB\-x\fR: confirm each short head against the RGW manifest, search the bucket holding its tails for an intact source, and plan its repair. A dry run: nothing is written. Each tail bucket is listed once (\fBbucket radoslist\fR).
+.TP
+\fB\-\-repair\fR
+With \fB\-x\fR: as \fB\-\-source\-search\fR, then repair the READY short heads at the RADOS level (see SHORT HEADS). While scanning: repair the short heads the scan finds, on a separate thread; this also requires \fB\-\-yes\-i\-really\-really\-mean\-it\fR.
+.TP
+\fB\-\-verify\-md5\fR
+With \fB\-\-repair\fR: read whole objects from RADOS and check their MD5 against the ETag, the source before writing and the repaired object after (single-part, uncompressed, unencrypted objects).
+.TP
+\fB\-\-yes\-i\-really\-really\-mean\-it\fR
+Confirm \fB\-\-repair\fR while scanning: short heads are repaired without review.
 .SH SHORT HEADS
 With \fBrgw_max_chunk_size\fR larger than \fBrgw_get_obj_max_req_size\fR, an S3 CopyObject (or rename) of a single-part object copies only the first \fBrgw_get_obj_max_req_size\fR bytes of the head RADOS object, while the tail RADOS objects are shared with the source and keep their full size. During the scan, a single-part object whose head is smaller than its largest tail is recorded as a short head (assuming \fBrgw_obj_stripe_size\fR equals \fBrgw_max_chunk_size\fR). The check uses the sizes from the scan's own stats. This bug is present only in some Ceph versions: check the RGW version the cluster runs, and has run in the past, against the Ceph release notes and tracker; on unaffected versions the check simply finds no short heads, unless the same damage came from another cause. Objects with a missing or failed stat are counted as unchecked (\fB\-r\fR). Each version in a versioned bucket is checked on its own, and is reported as \fI<object>[<version id>]\fR.
 .PP
-Confirm them against the RGW manifest, and find an intact source to restore from, with \fBrgw\-short\-head\-verify\fR:
+Confirm them against the RGW manifest, find an intact source and plan their repair (a dry run) with \fB\-x \-\-source\-search\fR; repair them with \fB\-x \-\-repair\fR:
 .nf
-  rgw-gap-list -g -j | rgw-short-head-verify
+  rgw-gap-list -x --source-search
+  rgw-gap-list -x --repair --verify-md5
 .fi
+.PP
+A copy's head holds the same stored bytes as its source's head, so a short head with an INTACT source (another object sharing its tails, with a complete head) is repaired by writing the first \fIexpected_head_size\fR bytes of the source's head over the damaged head's data. The head's xattrs (manifest, ETag, ACL, metadata) are kept; the tails, their refcounts and the bucket index are not touched. A short head is NOT REPAIRABLE when no intact source has the same data (ETag, size and manifest layout), when its manifest itself records the short head size (re-copy the object through RGW), or when it is encrypted. Before writing, the damaged head is read again and must be unchanged; the write is guarded by the head's RADOS object version, so an object RGW rewrites meanwhile is never overwritten (FAILED), and the head is read back afterwards (REPAIRED). Each repair is logged at WARNING. In a multisite configuration a RADOS write is not logged for sync: check each zone on its own.
+.PP
+Each check is printed under its short head and stored with the bucket's results: \fB\-g\fR shows the last check of each short head, and \fB\-r\fR and \fB\-\-promexport\fR count their outcomes. The stored checks are removed when the bucket is rescanned, and by \fB\-d\fR.
+.PP
+A scan can repair what it finds, without review:
+.nf
+  rgw-gap-list --repair --yes-i-really-really-mean-it
+.fi
+.PP
+When a bucket's scan ends, its short heads are handed to a separate thread, which checks and repairs them while the scan moves on; the process waits for it at the end. A process stopped by a signal leaves the queued buckets unchecked: run \fB\-x \-\-repair\fR for them.
 .SH MULTI-PROCESS OPERATION
 Any number of instances may run at once, on one or several hosts, as long as they use the same sync pool and namespace. Coordination happens through objects in the sync namespace:
 .IP \(bu 2
