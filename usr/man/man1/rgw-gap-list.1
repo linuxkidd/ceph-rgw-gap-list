@@ -1,4 +1,4 @@
-.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 5.5.2" "User Commands"
+.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 5.6" "User Commands"
 .SH NAME
 rgw-gap-list \- Ceph RGW bucket gap detection and consistency checking tool
 .SH SYNOPSIS
@@ -18,7 +18,7 @@ Maximum age (in seconds) of last scan before rescan is forced. Default 7 days.
 .TP
 \fB\-b BUCKETLIST, \-\-bucketlist BUCKETLIST\fR
 Optional: Bucket(s) to operate on, default is all buckets, quoted space separated list is supported. Supercedes -l.
-Listed buckets still use the synchronized state: buckets scanned within MAXAGE are skipped (use \fB\-a 1\fR to force a rescan).
+Listed buckets still use the synchronized state: buckets scanned within MAXAGE are skipped (use \fB\-a 1\fR to force a rescan). Invalid bucket names in \-b, \-l, \-e and \-f are reported on stderr and skipped; legacy names with uppercase letters or underscores are accepted.
 .TP
 \fB\-e EXCLUDELIST, \-\-excludelist EXCLUDELIST\fR
 Optional: Bucket(s) to skip, default is process all buckets, quoted space separated list is supported. Supercedes -f.
@@ -33,7 +33,7 @@ Ceph conf file to use, default '/etc/ceph/ceph.conf'.
 Ceph Client Name to use, default 'client.admin'.
 .TP
 \fB\-\-ceph_client_keyring CLIENT_KEYRING\fR
-Ceph Client Keyring file to use, default '/etc/ceph/ceph.client.admin.keyring'.
+Ceph Client Keyring file to use. Default: librados' search path for the client name, e.g. '/etc/ceph/ceph.client.admin.keyring' for client.admin.  If no keyring holding the client's key is found, rgw\-gap\-list exits immediately, listing the paths searched.
 .TP
 \fB\-d, \-\-delete\fR
 Remove all sync, results and leftover lock objects, then Exit. Used to clear all synchronized bucket status data and gap results. Refused while other processes are active.
@@ -57,7 +57,7 @@ What namespace to use for sync / results objects. Default: rgw-gap-list.
 Bucket Data Pool(s), default 'default.rgw.buckets.data default.rgw.buckets.non-ec', quoted space separated list is supported. An empty value means the default.
 .TP
 \fB\-\-promexport\fR
-Prometheus Export.  All other processing and output options are ignored if this flag is specified.
+Prometheus Export: gap counts per bucket and kind, bucket scan states, last completion time, and active hosts / processes.  All other processing and output options are ignored if this flag is specified.
 .TP
 \fB\-s SYNCPOOL, \-\-syncpool SYNCPOOL\fR
 Synchronization / Queuing pool for the script to use, default 'default.rgw.buckets.index'.

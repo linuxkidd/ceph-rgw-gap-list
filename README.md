@@ -10,7 +10,7 @@ The `rgw-gap-list` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
-Current version: **5.5.2** (see the change log at the top of `usr/bin/rgw-gap-list`).
+Current version: **5.6** (see the change log at the top of `usr/bin/rgw-gap-list`).
 
 ## How It Works
 
@@ -33,7 +33,7 @@ All instances should run the same version: older versions do not take the locks.
 
 - `-r` shows each running process (progress, queue depth, current objects/s) and each bucket's state: completed (with scan duration and whole-bucket objects/s), FAILED (with the reason), or started but not completed.
 - `-g` lists the recorded gaps; `-x` re-checks them against RADOS and lists those still missing, warning about any that could not be checked.
-- `--promexport` prints Prometheus metrics.
+- `--promexport` prints Prometheus metrics: gap counts per bucket and kind, bucket scan states, last completion time, and active hosts / processes.
 - `-j` switches `-g`, `-r` and `-x` to JSON output.
 
 ## Systemd Unit Files
@@ -92,13 +92,13 @@ Values containing spaces (bucket and pool lists) can be single-quoted inside `OP
 
 The available options include (see `rgw-gap-list --help` or `man rgw-gap-list` for full details):
 - `-a MAXAGE`: Rescan buckets whose last scan is older than this many seconds (default 7 days)
-- `-b BUCKETLIST`: Bucket(s) to operate on (space-separated list). Listed buckets still honor `-a`; use `-a 1` to force a rescan
+- `-b BUCKETLIST`: Bucket(s) to operate on (space-separated list). Listed buckets still honor `-a`; use `-a 1` to force a rescan. Invalid bucket names in `-b`, `-l`, `-e` and `-f` are reported on stderr and skipped
 - `-l LISTFILE`: File with list of buckets to operate on, one per line
 - `-e EXCLUDELIST`: Bucket(s) to skip (space-separated list)
 - `-f EXCLUDEFILE`: File with list of buckets to skip, one per line
 - `-m MATCH`: Only check objects whose names start with this prefix
 - `-c CONF`: Ceph conf file to use, default '/etc/ceph/ceph.conf'
-- `--ceph_client_name` / `--ceph_client_keyring`: Ceph client name and keyring to use
+- `--ceph_client_name` / `--ceph_client_keyring`: Ceph client name (default `client.admin`) and keyring. Without a keyring, librados looks in its default locations for that client, e.g. `/etc/ceph/ceph.client.<name>.keyring`. If no keyring with that client's key is found, the tool exits at once with the paths it searched, instead of waiting out librados' 300 s connection timeout
 - `-i INFLIGHT`: The maximum number of asynchronous RADOS stat operations to allow to be in flight (default 15000)
 - `-p POOL`: Bucket Data Pool(s) to check (space-separated list)
 - `-s SYNCPOOL`: Synchronization pool to use

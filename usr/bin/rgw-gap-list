@@ -3,10 +3,10 @@
 """
 By: Michael J. Kidd (linuxkidd)
 Last Revision: 2026-12-02
-Version: 5.5.2
+Version: 5.6
 
 ## Major version change log
-v5.5.2: Correctness, coordination and robustness fixes:
+v5.6: Correctness, coordination and robustness fixes:
         - Fixed a deadlock and lost gaps when an object had to be checked in
           more than one data pool; only ENOENT counts as a gap (other stat
           errors are retried, then mark the bucket scan FAILED)
@@ -22,6 +22,19 @@ v5.5.2: Correctness, coordination and robustness fixes:
           shard count and format, and time formatting in reports
         - '-N' short option for '--namespace'; empty / whitespace only '-b',
           '-e' and '-p' values mean the default
+        - Legacy bucket names ( uppercase, underscores ) accepted in -b / -l /
+          -e / -f; invalid names are reported instead of silently dropped
+        - Growing the shard count moves bucket scan state to the new shards
+          instead of discarding it ( which forced a full rescan )
+        - Results objects are deleted by the header's count ( not stopping at
+          a missing one ); '-d' removes every results object in the namespace
+        - Without --ceph_client_keyring, librados finds the keyring for the
+          client name instead of always using the admin keyring path
+        - Keyring precheck: a missing keyring, or one without the client's key,
+          exits immediately with a clear message instead of retrying until the
+          300 s connection timeout
+        - '--promexport': HELP text for every metric, and
+          rgw_gap_scan_active_processes
 v5.3: Add client name/keyring support
 v5.2: Added prometheus exporter
 v5: Now multi-threaded ( separate submit / process threads )
@@ -38,8 +51,8 @@ user data being deleted for Ceph RGW S3 objects.  It's rare, but has happend.
 
 There is a shell script tool available ( that I also wrote ) but it has a few
 drawbacks:
-- It must wait for a complete `radosgw-admin bucket radoslist` to complete
-- It must wait for a complete `rados ls` on the bucket data pool to complete
+- It must wait for a full `radosgw-admin bucket radoslist` to complete
+- It must wait for a full `rados ls` on the bucket data pool to complete
 - Then it compares the listings looking for gaps in `rados ls`
 - It's prone to false positives which can be tedious for mere mortals to
   verify.
@@ -156,6 +169,60 @@ class CephClusterConnection:
         self.sync_ioctl = None
         self.namespace = namespace
 
+    def check_keyring(self) -> None:
+        """
+        Confirm a key for the client name can be found before connecting: without
+        one, librados does not fail, it retries until client_mount_timeout (300 s by
+        default) and then reports only a timeout.  Exits with a clear message instead.
+
+        Uses librados' own resolved settings ( after ceph.conf, metavariables such
+        as $name expanded ), so the paths checked are exactly those it would use.
+        A binary keyring ( keyring.bin ) can't be parsed here; it is accepted if it
+        contains the client's id ( e.g. "admin" for client.admin ), which the binary
+        format stores as a plain string.  Skipped when cephx is not required.
+        """
+        def conf(option: str) -> str:
+            try:
+                return self.cluster.conf_get(option) or ''
+            except (rados.Error, KeyError):
+                return ''
+
+        if 'cephx' not in conf('auth_client_required'):
+            return
+        name = conf('name') or self.client_name or 'client.admin'
+        if conf('key'):
+            return
+        keyfile = conf('keyfile')
+        if keyfile:
+            if os.access(keyfile, os.R_OK):
+                return
+            logger.critical("The keyfile %s for %s is missing or not readable.", keyfile, name)
+            sys.exit(1)
+
+        section = re.compile(r"^\s*\[\s*" + re.escape(name) + r"\s*\]\s*$", re.M)
+        problems = []
+        for path in (p.strip() for p in re.split(r"[,;\s]+", conf('keyring')) if p.strip()):
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, "rb") as kf:
+                    data = kf.read()
+            except OSError as e:
+                problems.append(f"{path} ( not readable: {e.strerror} )")
+                continue
+            try:
+                found = bool(section.search(data.decode("utf-8")))
+            except UnicodeDecodeError:
+                found = name.split('.', 1)[-1].encode("utf-8") in data   # Binary keyring
+            if found:
+                return
+            problems.append(f"{path} ( no {name} entry )")
+
+        logger.critical("No keyring with a key for %s was found%s.  Searched: %s.  "
+                        "Use --ceph_client_keyring to name the keyring file.",
+                        name, (": " + "; ".join(problems)) if problems else "", conf('keyring') or '(none)')
+        sys.exit(1)
+
     def __enter__(self):
         """
         Called when entering the 'with' block.
@@ -166,10 +233,13 @@ class CephClusterConnection:
         Returns:
             CephClusterConnection: The instance itself for use in 'with' statements
         """
+        # Without an explicit keyring, librados searches its default locations for
+        # this client name (e.g. /etc/ceph/ceph.<name>.keyring, /etc/ceph/ceph.keyring).
         self.cluster = rados.Rados(
             conffile=self.ceph_conf,
             name=self.client_name,
-            conf={'keyring': self.client_keyring})
+            conf={'keyring': self.client_keyring} if self.client_keyring else {})
+        self.check_keyring()
         try:
             self.cluster.connect()
             logger.info("Successfully connected to the Ceph cluster.")
@@ -389,6 +459,23 @@ class CephClusterConnection:
         with rados.WriteOpCtx() as write_op:
             self.sync_ioctl.set_omap(write_op,(key_name, ),( contents, ))
             self.sync_ioctl.operate_write_op(write_op, object_name)
+
+    def write_syncpool_omap_multi(self, object_name: str, entries: Dict[str, Dict], batch_size: int = 1000) -> None:
+        """
+        Write several omap key/value pairs (values JSON-encoded) to an object in the
+        sync pool, in batches.
+
+        Args:
+            object_name (str): Name of the object to write omap data to
+            entries (Dict[str, Dict]): Keys and values to write
+            batch_size (int): Keys per write operation
+        """
+        items = list(entries.items())
+        for start in range(0, len(items), batch_size):
+            batch = items[start:start + batch_size]
+            with rados.WriteOpCtx() as write_op:
+                self.sync_ioctl.set_omap(write_op, tuple(k for k, _ in batch), tuple(json.dumps(v) for _, v in batch))
+                self.sync_ioctl.operate_write_op(write_op, object_name)
 
     def read_syncpool_omap_vals(self, object_name: str) -> Dict:
         """
@@ -760,10 +847,9 @@ class CephGapScanner:
             if shard_count <= ( bucket_metadata_header["shard_count"] * 1.5 ) or running_hosts:
                 shard_count = self.shard_count = bucket_metadata_header["shard_count"]
             else:
-                logger.info("No running hosts, and shard count is too low, resetting sync objects.")
-                self.delete_sync_objects()
-                self.populate_sync_objects(shard_count, bucket_count)
-                return
+                logger.info("No running hosts, and shard count is too low: resharding sync objects from %i to %i shards.",
+                            bucket_metadata_header["shard_count"], shard_count)
+                self.reshard_sync_objects(bucket_metadata_header, shard_count, bucket_count)
         else:
             logger.info("Populating sync objects...")
             logger.debug("Creating primary sync object: %s", self.SYNC_OBJECT_NAME)
@@ -780,6 +866,49 @@ class CephGapScanner:
                 self.ceph.write_syncpool_object_data(f"{self.SYNC_OBJECT_NAME}.{i}",'')
 
         logger.info("Finished populating sync objects...")
+
+    def reshard_sync_objects(self, header: Dict, new_shard_count: int, bucket_count: int) -> None:
+        """
+        Grow the number of sync shards, moving each bucket's scan state to its new
+        shard rather than discarding it (which would force every bucket to be
+        rescanned).  Must be called under the startup lock with no other processes
+        running.
+
+        Shards are processed one at a time, so memory use is bounded by one shard.
+        Each entry is written to its new shard before it is removed from the old one,
+        and the header's shard count is updated last: if this is interrupted, a moved
+        bucket is at worst looked up in its old shard, not found, and rescanned.
+
+        Args:
+            header (Dict): The current sync header
+            new_shard_count (int): The new number of shards
+            bucket_count (int): Total count of buckets, recorded in the header
+        """
+        old_shard_count = header["shard_count"]
+        self.shard_count = new_shard_count   # hash_bucket_name() now maps to the new shards
+
+        for i in range(new_shard_count):
+            self.renew_startup_lock()
+            if not self.ceph.stat_syncpool_object(f"{self.SYNC_OBJECT_NAME}.{i}"):
+                self.ceph.write_syncpool_object_data(f"{self.SYNC_OBJECT_NAME}.{i}", '')
+
+        moved = 0
+        for i in range(old_shard_count):
+            self.renew_startup_lock()
+            old_shard = f"{self.SYNC_OBJECT_NAME}.{i}"
+            by_target: Dict[int, Dict[str, Dict]] = {}
+            for bucket_name, state in self.ceph.read_syncpool_omap_vals(old_shard).items():
+                target = self.hash_bucket_name(bucket_name)
+                if target != i:
+                    by_target.setdefault(target, {})[bucket_name] = state
+            for target, entries in by_target.items():
+                self.ceph.write_syncpool_omap_multi(f"{self.SYNC_OBJECT_NAME}.{target}", entries)
+                self.ceph.remove_syncpool_omap_keys(old_shard, list(entries))
+                moved += len(entries)
+
+        header = dict(header, shard_count=new_shard_count, bucket_count=bucket_count)
+        self.ceph.write_syncpool_object_data(self.SYNC_OBJECT_NAME, json.dumps(header))
+        logger.info("Resharded sync objects to %i shards, moved %i bucket state entries.", new_shard_count, moved)
 
     def touch_sync_state(self, bucket_name: str = '', rados_obj_count: int = 0, qsize: int = 0) -> None:
         """
@@ -867,22 +996,31 @@ class CephGapScanner:
             logger.critical("There are active running processes. Exiting!")
             sys.exit(1)
 
-        if len(bucket_list) > 0:
-            logger.debug("Deleting prior gap results for bucket(s) %s", bucket_list)
-        else:
+        if remove_all:
+            # List the namespace rather than trusting the header, so results objects of
+            # buckets missing from it (e.g. after a failed write) are removed too.
             logger.critical("Deleting gap results object(s)...")
-            bucket_list = list(self.read_gap_header(cache=True))
-
-        for bucket_name in bucket_list:
-            idx = 0
-            while True:
-                idx += 1
-                results_object = f"{self.RESULTS_OBJECT_NAME}.{bucket_name}.{idx}"
-                if self.ceph.stat_syncpool_object(results_object):
-                    logger.info("Sync object found, deleting: %s", results_object)
-                    self.ceph.remove_syncpool_object(results_object)
-                else:
-                    break
+            for results_object in self.ceph.list_syncpool_objects(f"{self.RESULTS_OBJECT_NAME}."):
+                logger.info("Deleting results object: %s", results_object)
+                self.ceph.remove_syncpool_object(results_object)
+        else:
+            logger.debug("Deleting prior gap results for bucket(s) %s", bucket_list)
+            header = self.ceph.read_syncpool_omap_vals_by_keys(self.RESULTS_OBJECT_NAME, tuple(bucket_list))
+            for bucket_name in bucket_list:
+                # Delete every object the header knows of, even if one in the middle is
+                # missing, then anything beyond that count (left by a failed write).
+                known = 0
+                if isinstance(header.get(bucket_name), dict):
+                    known = int(header[bucket_name].get("results_obj_count", 0))
+                idx = 0
+                while True:
+                    idx += 1
+                    results_object = f"{self.RESULTS_OBJECT_NAME}.{bucket_name}.{idx}"
+                    if self.ceph.stat_syncpool_object(results_object):
+                        logger.info("Results object found, deleting: %s", results_object)
+                        self.ceph.remove_syncpool_object(results_object)
+                    elif idx > known:
+                        break
 
         if remove_all:
             if self.ceph.stat_syncpool_object(self.RESULTS_OBJECT_NAME):
@@ -1441,13 +1579,19 @@ class CephGapScanner:
                 states["stale" if now - st["end_time"] > self.max_age else "completed"] += 1
             else:
                 states["running_or_dead"] += 1
+        out.append("# HELP rgw_gap_scan_buckets Buckets by scan state: completed, stale (completed longer ago than the max age) or running_or_dead (started, not completed)")
         out.append("# TYPE rgw_gap_scan_buckets gauge")
         for s, n in states.items():
             out.append(f'rgw_gap_scan_buckets{{state="{s}"}} {n}')
+        out.append("# HELP rgw_gap_scan_last_completed_seconds Unix time of the most recently completed bucket scan")
         out.append("# TYPE rgw_gap_scan_last_completed_seconds gauge")
         out.append(f'rgw_gap_scan_last_completed_seconds {int(last_done)}')
+        out.append("# HELP rgw_gap_scan_active_hosts Hosts with at least one active scanning process")
         out.append("# TYPE rgw_gap_scan_active_hosts gauge")
         out.append(f'rgw_gap_scan_active_hosts {len(running_hosts)}')
+        out.append("# HELP rgw_gap_scan_active_processes Active scanning processes, across all hosts")
+        out.append("# TYPE rgw_gap_scan_active_processes gauge")
+        out.append(f'rgw_gap_scan_active_processes {sum(len(procs) for procs in running_hosts.values())}')
 
         print("\n".join(out))
 
@@ -1970,7 +2114,7 @@ if __name__ == "__main__":
     parser.add_argument("-f", "--excludefile", default = '', help="Optional: File with list of bucket(s) to skip, should be one bucket name per line.")
     parser.add_argument("-c", "--conf", default = '/etc/ceph/ceph.conf', help="Ceph conf file to use, default '/etc/ceph/ceph.conf'")
     parser.add_argument("--ceph_client_name", default = 'client.admin', help="Ceph client name to use, default 'client.admin'")
-    parser.add_argument("--ceph_client_keyring", default = '/etc/ceph/ceph.client.admin.keyring', help="Ceph client keyring to use, default '/etc/ceph/ceph.client.admin.keyring'")
+    parser.add_argument("--ceph_client_keyring", default = None, help="Ceph client keyring to use.  Default: librados' search path for the client name, e.g. '/etc/ceph/ceph.client.admin.keyring' for client.admin")
     parser.add_argument("-d", "--delete",  default = False, action="store_true", help="Remove all sync, results and leftover lock objects, then Exit. Used to clear all synchronized bucket status data and gap results.  Refused while other processes are active.")
     parser.add_argument("-g", "--gaps",  default = False, action="store_true", help="Dump the gap results from RADOS object contents.  All other options are ignore ( except -j )")
     parser.add_argument("-i", "--inflight",  default = 15000, type=int, help="Maximum number of in-flight ops to allow without a response.  Default: 15000")
@@ -2003,33 +2147,42 @@ if __name__ == "__main__":
 
     bucket_list = []
     exclude_bucket_list = []
-    BUCKET_NAME_RE = re.compile(
-        r"^([a-zA-Z0-9][a-zA-Z0-9._-]*/)?[a-z0-9][a-z0-9.-]{1,253}[a-z0-9]$"
-    )
+    # RGW bucket names, including legacy names created before strict S3 naming
+    # (uppercase letters and underscores, up to 255 characters), with an optional
+    # "tenant/" prefix.  Names that don't fit are reported, not silently dropped.
+    BUCKET_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9._-]{1,255}$")
+
+    def parse_bucket_names(names: List[str], source: str) -> List[str]:
+        """
+        Validate bucket names from an option or file, warning about each invalid one.
+        Empty entries ( e.g. blank lines ) are skipped silently.
+        """
+        valid = []
+        for name in names:
+            if not name:
+                continue
+            if BUCKET_NAME_RE.match(name):
+                valid.append(name)
+            else:
+                # Printed rather than logged: it is feedback on the user's own input and
+                # must be visible at the default verbosity (which only logs CRITICAL).
+                print(f"WARNING: Ignoring invalid bucket name {name!r} from {source}", file=sys.stderr)
+        if not valid:
+            logger.critical("%s did not contain any valid bucket names.  Please confirm proper bucket names are present.", source)
+            sys.exit(1)
+        return valid
 
     if args.excludelist.strip():
-        exclude_bucket_list = [ bn for bn in args.excludelist.split() if BUCKET_NAME_RE.match(bn) ]
-        if len(exclude_bucket_list) == 0:
-            logger.critical("The provided exclude bucket list did not contain any valid bucket names.  Please confirm proper s3 bucket names are present.")
-            sys.exit(1)
+        exclude_bucket_list = parse_bucket_names(args.excludelist.split(), "the exclude bucket list (-e)")
     elif args.excludefile:
         with open(args.excludefile, encoding="utf-8") as elist:
-            exclude_bucket_list = [ line.strip() for line in elist if BUCKET_NAME_RE.match(line.strip()) ]
-        if len(exclude_bucket_list) == 0:
-            logger.critical("The provided exclude bucket list file did not contain any valid bucket names.  Please confirm proper s3 bucket names are present.")
-            sys.exit(1)
+            exclude_bucket_list = parse_bucket_names([line.strip() for line in elist], f"the exclude bucket file {args.excludefile}")
 
     if args.bucketlist.strip():
-        bucket_list = [ bn for bn in args.bucketlist.split() if BUCKET_NAME_RE.match(bn) ]
-        if len(bucket_list) == 0:
-            logger.critical("The provided bucket list did not contain any valid bucket names.  Please confirm proper s3 bucket names are present.")
-            sys.exit(1)
+        bucket_list = parse_bucket_names(args.bucketlist.split(), "the bucket list (-b)")
     elif args.listfile:
         with open(args.listfile, encoding="utf-8") as blist:
-            bucket_list = [ line.strip() for line in blist if BUCKET_NAME_RE.match(line.strip()) ]
-        if len(bucket_list) == 0:
-            logger.critical("The provided bucket list file did not contain any valid bucket names.  Please confirm proper s3 bucket names are present.")
-            sys.exit(1)
+            bucket_list = parse_bucket_names([line.strip() for line in blist], f"the bucket list file {args.listfile}")
 
     with CephClusterConnection(
             ceph_conf=args.conf, 

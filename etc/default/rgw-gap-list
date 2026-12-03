@@ -42,8 +42,9 @@
 #   --ceph_client_name CEPH_CLIENT_NAME
 #                         Ceph client name to use, default 'client.admin'
 #   --ceph_client_keyring CEPH_CLIENT_KEYRING
-#                         Ceph client keyring to use, default
-#                         '/etc/ceph/ceph.client.admin.keyring'
+#                         Ceph client keyring to use. Default: librados' search
+#                         path for the client name, e.g.
+#                         '/etc/ceph/ceph.client.admin.keyring' for client.admin
 #   -d, --delete          Remove all sync, results and leftover lock objects,
 #                         then Exit. Used to clear all synchronized bucket
 #                         status data and gap results. Refused while other

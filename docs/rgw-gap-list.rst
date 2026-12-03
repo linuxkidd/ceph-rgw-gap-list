@@ -38,7 +38,9 @@ Options
    Optional: Bucket(s) to operate on, default is all buckets, quoted space 
    separated list is supported. Supercedes -l. Listed buckets still use the
    synchronized state: buckets scanned within MAXAGE are skipped (use
-   ``-a 1`` to force a rescan).
+   ``-a 1`` to force a rescan). Invalid bucket names in -b, -l, -e and -f
+   are reported on stderr and skipped; legacy names with uppercase letters or
+   underscores are accepted.
 
 .. option:: -e EXCLUDELIST, --excludelist EXCLUDELIST
 
@@ -60,8 +62,10 @@ Options
 
 .. option:: --ceph_client_keyring CLIENT_KEYRING
 
-   Ceph Client Keyring file to use, 
-   default '/etc/ceph/ceph.client.admin.keyring'.
+   Ceph Client Keyring file to use. Default: librados' search path for the
+   client name, e.g. '/etc/ceph/ceph.client.admin.keyring' for client.admin.
+   If no keyring holding the client's key is found, rgw-gap-list exits
+   immediately, listing the paths searched.
 
 .. option:: -d, --delete
 
@@ -100,8 +104,9 @@ Options
 
 .. option:: --promexport
 
-   Prometheus Export.  All other processing and output options are ignored if
-   this flag is specified.
+   Prometheus Export: gap counts per bucket and kind, bucket scan states, last
+   completion time, and active hosts / processes.  All other processing and
+   output options are ignored if this flag is specified.
 
 .. option:: -s SYNCPOOL, --syncpool SYNCPOOL
 
