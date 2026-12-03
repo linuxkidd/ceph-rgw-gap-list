@@ -9,6 +9,9 @@ Version: 5.6
 v5.6: Correctness, coordination and robustness fixes:
         - Recording a gap no longer re-serializes all pending results ( up to
           4mb ) to check their size, which slowed buckets with many gaps
+        - Skipping a bucket no longer reads the whole process list: the bucket's
+          own state decides, then the lock; the list is read only to name the
+          holder of a busy lock
         - Fixed a deadlock and lost gaps when an object had to be checked in
           more than one data pool; only ENOENT counts as a gap (other stat
           errors are retried, then mark the bucket scan FAILED)
@@ -1769,8 +1772,11 @@ class CephGapScanner:
         Process a single bucket for gap detection, if no other process is scanning it.
 
         A bucket is claimed with an exclusive RADOS lock on lock.<bucket> before it is
-        scanned, so two processes cannot both claim it.  The sync state check before
-        the lock is only a cheap pre-filter; the lock is what makes the claim atomic.
+        scanned, so two processes cannot both claim it.  The bucket's own sync state
+        ( one omap key ) is checked first, so recently scanned buckets are skipped
+        without taking the lock; the lock is what makes the claim atomic.  The process
+        list is only read when the lock is busy, to name the process holding it, so
+        skipping a bucket costs the same however many processes are running.
 
         Args:
             bucket_name (str): Name of the bucket to process
@@ -1782,15 +1788,16 @@ class CephGapScanner:
         self.bucket_stat_errors = 0
 
         logger.info("Checking %s via sync state", bucket_name)
-        is_scanning = self.is_bucket_scanning(bucket_name)
-        if is_scanning:
-            logger.info("Bucket %s is actively being scanned on %s (%i)", bucket_name, is_scanning['hostname'], int(is_scanning['pid']))
-            return None
-
         if not self.bucket_needs_scan(bucket_name):
             return None
 
         if not self.acquire_bucket_lock(bucket_name):
+            if logger.isEnabledFor(logging.INFO):
+                is_scanning = self.is_bucket_scanning(bucket_name)
+                if is_scanning:
+                    logger.info("Bucket %s is actively being scanned on %s (%s).  Skipping.",
+                                bucket_name, is_scanning['hostname'], is_scanning['pid'])
+                    return None
             logger.info("Bucket %s is locked by another process.  Skipping.", bucket_name)
             return None
 
