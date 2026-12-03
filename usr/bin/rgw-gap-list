@@ -11,12 +11,14 @@ v6.0: Repeated data ( issue #16 ) replaces the data check of 5.7 / 5.8,
         copy keeps the source's size and ETag, but from
         rgw_get_obj_max_req_size bytes on its data repeats the first
         rgw_get_obj_max_req_size bytes ( seen on 20.2.1 with rgw_max_chunk_size
-        16M and rgw_get_obj_max_req_size 4M, for single-part objects of more
-        than 4M and up to 16M ).
+        16M and rgw_get_obj_max_req_size 4M, for single-part objects larger
+        than 4M ).  Only the head RADOS object is damaged: the tails of an
+        object larger than rgw_max_chunk_size are not affected.
       - '--check-repeat' ( opt-in, it reads data ): while scanning, each
         single-part object whose head is larger than the period has 64 KiB read
-        at 0 and at the period; only if those match is the whole object read
-        and its MD5 compared with its ETag.  Damaged objects are listed by '-g'
+        at 0 and at the period; only if those match is the head checked for
+        the repeat, and the whole object hashed ( the tails only because the
+        ETag covers them ) to compare its MD5 with its ETag.  Damaged objects are listed by '-g'
         and '-x' as REPEATED DATA, and counted by '-r' and '--promexport'
         ( rgw_gap_repeated_data_objects, rgw_gap_repeated_data_checks )
       - '--rgw_get_obj_max_req_size': the period, default 4M; the cluster's
@@ -3769,7 +3771,8 @@ def main() -> None:
     parser.add_argument("--check-repeat", default = False, action="store_true",
                         help="While scanning, also check the data of each single-part object whose head is larger than the repeat "
                              "period, for the CopyObject damage of issue #16: data repeating its first period bytes, not matching "
-                             "its ETag.  Reads 64 KiB twice per such object, and the whole object only when those match")
+                             "its ETag.  Reads 64 KiB twice per such object, and only when those match the head and any "
+                             "tails ( the tails for the MD5: only the head is damaged )")
     parser.add_argument("--rgw_get_obj_max_req_size", default = None, type=parse_size, metavar="SIZE",
                         help="With --check-repeat: the repeat period, the rgw_get_obj_max_req_size the damaged copies were made with "
                              "( K / M / G suffixes accepted ).  Default 4M.  Give it explicitly if the cluster's value was changed, "

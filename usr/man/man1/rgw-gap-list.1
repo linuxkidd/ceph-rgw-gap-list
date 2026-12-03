@@ -77,7 +77,7 @@ Optional: Verbosity level, multiple -v's are supported for higher verbosity, exa
 Used to verify the results from a prior run. Objects that now exist are dropped from the output; objects that could not be checked (RADOS errors other than "not found") stay listed and are counted in a warning (\fBverify_errors\fR in JSON output). Repeated data is checked again: objects whose data now matches their ETag, or that are gone, are dropped (\fBrepeated_data_fixed\fR in JSON output).
 .TP
 \fB\-\-check\-repeat\fR
-While scanning, also check the data of each single-part object whose head is larger than the repeat period for repeated data (see REPEATED DATA). Reads 64 KiB twice per such object, and the whole object only when those match.
+While scanning, also check the data of each single-part object whose head is larger than the repeat period for repeated data (see REPEATED DATA). Reads 64 KiB twice per such object, and only when those match the head and any tails (the tails for the MD5, as they are not damaged).
 .TP
 \fB\-\-rgw_get_obj_max_req_size SIZE\fR
 With \fB\-\-check\-repeat\fR: the repeat period, the \fBrgw_get_obj_max_req_size\fR the damaged copies were made with (K / M / G suffixes accepted). Default: 4M. Give it if the cluster's value has since been changed, e.g. as a workaround.
@@ -94,9 +94,9 @@ With \fB\-x \-\-repair\fR and a single bucket in \fB\-b\fR: also search this buc
 \fB\-\-yes\-i\-really\-really\-mean\-it\fR
 Confirm \fB\-\-repair\fR while scanning: repeated data is repaired without review.
 .SH REPEATED DATA
-On some Ceph versions an S3 CopyObject writes a damaged copy: from \fBrgw_get_obj_max_req_size\fR bytes on (the period, 4 MiB by default), its data repeats its first period bytes over and over, while it keeps the source's size and ETag. It was seen on Ceph 20.2.1 with \fBrgw_max_chunk_size\fR 16M and \fBrgw_get_obj_max_req_size\fR 4M, for single-part objects of more than 4 MiB and up to 16 MiB. Check the RGW versions the cluster runs, and has run, against the Ceph release notes and tracker.
+On some Ceph versions an S3 CopyObject writes a damaged copy: from \fBrgw_get_obj_max_req_size\fR bytes on (the period, 4 MiB by default), its data repeats its first period bytes over and over, while it keeps the source's size and ETag. It was seen on Ceph 20.2.1 with \fBrgw_max_chunk_size\fR 16M and \fBrgw_get_obj_max_req_size\fR 4M, for single-part objects larger than 4 MiB. Only the head RADOS object (the first \fBrgw_max_chunk_size\fR bytes) is damaged; the tail RADOS objects of a larger object are not affected. Check the RGW versions the cluster runs, and has run, against the Ceph release notes and tracker.
 .PP
-With \fB\-\-check\-repeat\fR, each single-part object whose head is larger than the period has 64 KiB read at offset 0 and at the period; only if those match is the whole object read. It is recorded when every period of its head repeats the first and the MD5 of its data differs from its ETag (data that repeats by itself, such as zeros, matches its ETag). Compressed and encrypted objects can't be checked from RADOS. Objects that could not be read are counted as unchecked (\fB\-r\fR). Each version in a versioned bucket is checked on its own, and is reported as \fI<object>[<version id>]\fR.
+With \fB\-\-check\-repeat\fR, each single-part object whose head is larger than the period has 64 KiB read at offset 0 and at the period; only if those match is the head checked, and the whole object (head and any tails) hashed. It is recorded when every period of its head repeats the first and the MD5 of its data differs from its ETag. The tails are read only because the ETag covers them; they are not damaged (data that repeats by itself, such as zeros, matches its ETag). Compressed and encrypted objects can't be checked from RADOS. Objects that could not be read are counted as unchecked (\fB\-r\fR). Each version in a versioned bucket is checked on its own, and is reported as \fI<object>[<version id>]\fR.
 .PP
 Confirm them, find an intact source and plan their repair (a dry run) with \fB\-x \-\-source\-search\fR; repair them with \fB\-x \-\-repair\fR:
 .nf

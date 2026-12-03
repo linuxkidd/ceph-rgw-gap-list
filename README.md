@@ -40,7 +40,7 @@ All instances should run the same version: older versions do not take the locks.
 
 ## Repeated Data Detection (CopyObject Damage, issue #16)
 
-On some Ceph versions an S3 CopyObject writes a damaged copy: from `rgw_get_obj_max_req_size` bytes on (the **period**, 4 MiB by default), its data repeats its first period bytes over and over. For a 10 MiB source the copy is `src[0:4M] + src[0:4M] + src[0:2M]`. The copy keeps the source's size and ETag, its head RADOS object is full size, and RGW serves the wrong data without an error (a client that checks a checksum stored at upload, such as a recent AWS CLI, fails the GET). It was seen on Ceph 20.2.1 with `rgw_max_chunk_size` 16M and `rgw_get_obj_max_req_size` 4M, for single-part objects of more than 4 MiB and up to 16 MiB (a copy onto itself damages the original). Check the RGW versions your cluster runs, and has run, against the Ceph release notes and tracker.
+On some Ceph versions an S3 CopyObject writes a damaged copy: from `rgw_get_obj_max_req_size` bytes on (the **period**, 4 MiB by default), its data repeats its first period bytes over and over. For a 10 MiB source the copy is `src[0:4M] + src[0:4M] + src[0:2M]`. The copy keeps the source's size and ETag, its head RADOS object is full size, and RGW serves the wrong data without an error (a client that checks a checksum stored at upload, such as a recent AWS CLI, fails the GET). It was seen on Ceph 20.2.1 with `rgw_max_chunk_size` 16M and `rgw_get_obj_max_req_size` 4M, for single-part objects larger than 4 MiB (a copy onto itself damages the original). Only the head RADOS object (the first `rgw_max_chunk_size` bytes) is damaged: the repeat starts at the period and ends with the head. The tail RADOS objects of an object larger than `rgw_max_chunk_size` are not affected. Check the RGW versions your cluster runs, and has run, against the Ceph release notes and tracker.
 
 The check reads data, so it is opt-in:
 
@@ -49,7 +49,7 @@ rgw-gap-list --check-repeat
 rgw-gap-list --check-repeat --rgw_get_obj_max_req_size 4M
 ```
 
-- Each single-part object whose head is larger than the period is checked on separate threads while the scan goes on. 64 KiB is read at offset 0 and at the period. If they differ (nearly every object), the object is fine. Only if they match is the whole object read: every period-sized block of the head must repeat the first, and the MD5 of the data must differ from the ETag. Data that repeats by itself (such as zeros) matches its ETag and is not reported. The ETag is read again afterwards, so an object rewritten meanwhile is never reported.
+- Each single-part object whose head is larger than the period is checked on separate threads while the scan goes on. 64 KiB is read at offset 0 and at the period. If they differ (nearly every object), the object is fine. Only if they match is the head checked: every period-sized block of the head must repeat the first. Then the whole object (head and any tails) is hashed, and its MD5 must differ from the ETag. The tails are read only because the ETag covers them; they are not damaged. Data that repeats by itself (such as zeros) matches its ETag and is not reported. The ETag is read again afterwards, so an object rewritten meanwhile is never reported.
 - `--rgw_get_obj_max_req_size` sets the period. If the cluster's value has since been changed (for example as a workaround), give the value the copies were made with.
 - Compressed and encrypted objects (including SSE-C) can't be checked from RADOS, because their stored data is not the object's data. Multipart objects are not affected.
 - `-g` lists damaged objects as `s3://<bucket>/<object> REPEATED DATA <head> <size> period <period>`, and `-x` checks them again (dropping those whose data now matches the ETag, or that are gone).
@@ -69,7 +69,7 @@ rgw-gap-list -x --source-search -j > repeated-data.json
 
 ### Repairing repeated data (RADOS level)
 
-`rgw-gap-list` can repair a damaged object without S3 access. It writes the first head-size bytes of an INTACT source's data over the damaged head's data. The head's xattrs (manifest, ETag, ACL, metadata) are kept, and any tails and the bucket index are not touched.
+`rgw-gap-list` can repair a damaged object without S3 access. It writes the first head-size bytes of an INTACT source's data over the damaged head's data. Only the head is written: the head's xattrs (manifest, ETag, ACL, metadata) are kept, and the tails (intact) and the bucket index are not touched.
 
 ```bash
 rgw-gap-list -x --source-search                                    # dry run: shows each planned repair

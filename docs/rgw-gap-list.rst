@@ -156,8 +156,8 @@ Options
 
    While scanning, also check the data of each single-part object whose head
    is larger than the repeat period for repeated data ( see `Repeated data`_ ).
-   Reads 64 KiB twice per such object, and the whole object only when those
-   match.
+   Reads 64 KiB twice per such object, and only when those match the head
+   and any tails ( the tails for the MD5, as they are not damaged ).
 
 .. option:: --rgw_get_obj_max_req_size SIZE
 
@@ -196,14 +196,17 @@ On some Ceph versions an S3 CopyObject writes a damaged copy: from
 ``rgw_get_obj_max_req_size`` bytes on ( the period, 4 MiB by default ), its
 data repeats its first period bytes over and over, while it keeps the source's
 size and ETag.  It was seen on Ceph 20.2.1 with ``rgw_max_chunk_size`` 16M and
-``rgw_get_obj_max_req_size`` 4M, for single-part objects of more than 4 MiB
-and up to 16 MiB.  Check the RGW versions the cluster runs, and has run,
+``rgw_get_obj_max_req_size`` 4M, for single-part objects larger than 4 MiB.
+Only the head RADOS object ( the first ``rgw_max_chunk_size`` bytes ) is
+damaged; the tail RADOS objects of a larger object are not affected.  Check the RGW versions the cluster runs, and has run,
 against the Ceph release notes and tracker.
 
 With --check-repeat, each single-part object whose head is larger than the
 period has 64 KiB read at offset 0 and at the period; only if those match is
-the whole object read.  It is recorded when every period of its head repeats
-the first and the MD5 of its data differs from its ETag ( data that repeats by
+the head checked, and the whole object ( head and any tails ) hashed.  It is
+recorded when every period of its head repeats the first and the MD5 of its
+data differs from its ETag.  The tails are read only because the ETag covers
+them; they are not damaged ( data that repeats by
 itself, such as zeros, matches its ETag ).  Compressed and encrypted objects
 can't be checked from RADOS.  Objects that could not be read are counted as
 unchecked ( ``-r`` ).  Each version in a versioned bucket is checked on its
