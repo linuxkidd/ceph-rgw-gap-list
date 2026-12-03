@@ -42,7 +42,7 @@ Remove all sync, results and leftover lock objects, then Exit. Used to clear all
 Dump the gap results from RADOS object contents. All other options are ignore ( except -j ).
 .TP
 \fB\-i INFLIGHT, \-\-inflight INFLIGHT\fR
-Maximum number of in-flight ops to allow without a response. Default: 15000.
+Maximum number of in-flight ops to allow without a response. With \-x, the number of objects being verified, each with one stat per data pool. Default: 15000.
 .TP
 \fB\-l LISTFILE, \-\-listfile LISTFILE\fR
 Optional: Bucket list file, should be one bucket name per line.

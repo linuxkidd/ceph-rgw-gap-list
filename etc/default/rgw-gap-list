@@ -53,7 +53,9 @@
 #                         other options are ignore ( except -j )
 #   -i, --inflight INFLIGHT
 #                         Maximum number of in-flight ops to allow without a
-#                         response. Default: 15000
+#                         response. With -x, the number of objects being
+#                         verified, each with one stat per data pool. Default:
+#                         15000
 #   -l, --listfile LISTFILE
 #                         Optional: Bucket list file, should be one bucket name
 #                         per line.

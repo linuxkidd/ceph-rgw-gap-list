@@ -14,7 +14,7 @@ Current version: **5.6** (see the change log at the top of `usr/bin/rgw-gap-list
 
 ## How It Works
 
-For each bucket, the tool streams `radosgw-admin bucket radoslist` and issues an asynchronous RADOS `stat` for every backing object, in each of the configured data pools. An object that is not found (`ENOENT`) in any pool is recorded as a gap. Results and per-bucket scan state are stored in RADOS (by default in the bucket index pool, namespace `rgw-gap-list`), so they can be reported on, verified and exported from any host.
+For each bucket, the tool streams `radosgw-admin bucket radoslist` and issues an asynchronous RADOS `stat` for every backing object in the first data pool; only objects not found there are checked in the remaining configured data pools. An object that is not found (`ENOENT`) in any pool is recorded as a gap. Stat results are handled as they complete (via librados completion callbacks), so one slow stat does not hold up the others. `-x` verify stats each recorded gap in every data pool at once. Results and per-bucket scan state are stored in RADOS (by default in the bucket index pool, namespace `rgw-gap-list`), so they can be reported on, verified and exported from any host.
 
 A bucket scan that cannot be completed reliably (a failed `radosgw-admin` call, or RADOS stat errors other than "not found" that persist after retries) is marked **FAILED** rather than clean, and is rescanned on the next run.
 
@@ -99,7 +99,7 @@ The available options include (see `rgw-gap-list --help` or `man rgw-gap-list` f
 - `-m MATCH`: Only check objects whose names start with this prefix
 - `-c CONF`: Ceph conf file to use, default '/etc/ceph/ceph.conf'
 - `--ceph_client_name` / `--ceph_client_keyring`: Ceph client name (default `client.admin`) and keyring. Without a keyring, librados looks in its default locations for that client, e.g. `/etc/ceph/ceph.client.<name>.keyring`. If no keyring with that client's key is found, the tool exits at once with the paths it searched, instead of waiting out librados' 300 s connection timeout
-- `-i INFLIGHT`: The maximum number of asynchronous RADOS stat operations to allow to be in flight (default 15000)
+- `-i INFLIGHT`: The maximum number of asynchronous RADOS stat operations to allow to be in flight (default 15000). With `-x`, the number of objects being verified, each with one stat per data pool
 - `-p POOL`: Bucket Data Pool(s) to check (space-separated list)
 - `-s SYNCPOOL`: Synchronization pool to use
 - `-N NAMESPACE`, `--namespace NAMESPACE`: Namespace to use for sync/results objects
