@@ -1,4 +1,4 @@
-# Options for rgw-gap-list@.service, passed to /usr/bin/rgw-gap-list.py via OPTS.
+# Options for rgw-gap-list@.service, passed to /usr/bin/rgw-gap-list via OPTS.
 #
 # Quoting: values containing spaces (bucket and pool lists) can be single-quoted
 # inside OPTS; systemd keeps a quoted value together as one argument, e.g.
@@ -12,15 +12,14 @@
 # scanning processes on one host; they share this file.  Instances on the same
 # or other hosts coordinate through the cluster, so each bucket is scanned once.
 #
-# rgw-gap-list.py --help:
+# rgw-gap-list --help:
 #
-# usage: rgw-gap-list.py [-h] [-a MAXAGE] [-b BUCKETLIST] [-e EXCLUDELIST]
-#                        [-f EXCLUDEFILE] [-c CONF]
-#                        [--ceph_client_name CEPH_CLIENT_NAME]
-#                        [--ceph_client_keyring CEPH_CLIENT_KEYRING] [-d] [-g]
-#                        [-i INFLIGHT] [-l LISTFILE] [-m MATCH] [-N NAMESPACE]
-#                        [-p POOL] [--promexport] [-s SYNCPOOL] [-r] [-j] [-v]
-#                        [-x]
+# usage: rgw-gap-list [-h] [-a MAXAGE] [-b BUCKETLIST] [-e EXCLUDELIST]
+#                     [-f EXCLUDEFILE] [-c CONF]
+#                     [--ceph_client_name CEPH_CLIENT_NAME]
+#                     [--ceph_client_keyring CEPH_CLIENT_KEYRING] [-d] [-g]
+#                     [-i INFLIGHT] [-l LISTFILE] [-m MATCH] [-N NAMESPACE]
+#                     [-p POOL] [--promexport] [-s SYNCPOOL] [-r] [-j] [-v] [-x]
 #
 # Multi-run / Multi-host capable rgw-gap-list tool
 #

@@ -1,12 +1,12 @@
 #!/bin/bash
 #
-# When using the rgw-gap-list.py script, it has been noted that deleted 
+# When using the rgw-gap-list script, it has been noted that deleted 
 # versioned objects have been incorrectly identified as gaps.  This script
 # can be used to check for these deleted versioned objects and will only
 # output any remaining gaps.
 # 
 # Usage:
-# ./rgw-gap-list.py -g | ./rgw-gap-verify-versioned.sh
+# rgw-gap-list -g | ./rgw-gap-verify-versioned.sh
 #
 # Results:
 # - Any versioned object that does not have the 'delete' marker set will output

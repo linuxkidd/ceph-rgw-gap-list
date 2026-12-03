@@ -1,11 +1,11 @@
 .TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 5.5.2" "User Commands"
 .SH NAME
-rgw-gap-list.py \- Ceph RGW bucket gap detection and consistency checking tool
+rgw-gap-list \- Ceph RGW bucket gap detection and consistency checking tool
 .SH SYNOPSIS
-.B rgw-gap-list.py
+.B rgw-gap-list
 [\fIOPTIONS\fR]
 .SH DESCRIPTION
-The \fBrgw-gap-list.py\fR tool is designed to identify gaps in Ceph RGW (RADOS Gateway) bucket data, perform consistency checks across buckets, and generate reports on bucket scrub metadata. It supports multi-run/multi-host environments for large-scale deployments.
+The \fBrgw-gap-list\fR tool is designed to identify gaps in Ceph RGW (RADOS Gateway) bucket data, perform consistency checks across buckets, and generate reports on bucket scrub metadata. It supports multi-run/multi-host environments for large-scale deployments.
 .PP
 This tool helps maintain data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets. It can operate on all buckets or specific buckets, with options to exclude certain buckets from processing.
 .SH OPTIONS
@@ -87,37 +87,37 @@ When scanning all buckets, the bucket list is streamed from \fBradosgw\-admin bu
 .TP
 Check all buckets with default settings:
 .nf
-  rgw-gap-list.py
+  rgw-gap-list
 .fi
 .TP
 Check specific buckets with verbosity:
 .nf
-  rgw-gap-list.py -b "bucket1 bucket2" -v -v
+  rgw-gap-list -b "bucket1 bucket2" -v -v
 .fi
 .TP
 Exclude certain buckets from processing:
 .nf
-  rgw-gap-list.py -e "bucket3 bucket4"
+  rgw-gap-list -e "bucket3 bucket4"
 .fi
 .TP
 Force a rescan of specific buckets scanned recently:
 .nf
-  rgw-gap-list.py -b "bucket1 bucket2" -a 1
+  rgw-gap-list -b "bucket1 bucket2" -a 1
 .fi
 .TP
 Generate a JSON report for all buckets:
 .nf
-  rgw-gap-list.py -r -j
+  rgw-gap-list -r -j
 .fi
 .TP
 Check gaps in RADOS object contents:
 .nf
-  rgw-gap-list.py -g
+  rgw-gap-list -g
 .fi
 .TP
 Clear all synchronized bucket status data:
 .nf
-  rgw-gap-list.py -d
+  rgw-gap-list -d
 .fi
 .SH FILES
 .TP

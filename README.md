@@ -2,7 +2,7 @@
 
 This project provides systemd unit and timer files to automate the execution of a tool that lists gaps in Ceph RGW (RADOS Gateway) buckets. The tool helps identify inconsistencies or missing objects in RGW buckets.
 
-The `rgw-gap-list.py` tool is designed to:
+The `rgw-gap-list` tool is designed to:
 - Identify gaps in Ceph RGW bucket data
 - Perform consistency checks across buckets
 - Generate reports on bucket scrub metadata
@@ -10,7 +10,7 @@ The `rgw-gap-list.py` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
-Current version: **5.5.2** (see the change log at the top of `usr/bin/rgw-gap-list.py`).
+Current version: **5.5.2** (see the change log at the top of `usr/bin/rgw-gap-list`).
 
 ## How It Works
 
@@ -90,7 +90,7 @@ OPTS="-p 'my_pool1 my_pool2' --namespace my-namespace"
 
 Values containing spaces (bucket and pool lists) can be single-quoted inside `OPTS`, as above: systemd passes a quoted value as one argument (verified with systemd 252 on RHEL 9 and systemd 262).
 
-The available options include (see `rgw-gap-list.py --help` or `man rgw-gap-list` for full details):
+The available options include (see `rgw-gap-list --help` or `man rgw-gap-list` for full details):
 - `-a MAXAGE`: Rescan buckets whose last scan is older than this many seconds (default 7 days)
 - `-b BUCKETLIST`: Bucket(s) to operate on (space-separated list). Listed buckets still honor `-a`; use `-a 1` to force a rescan
 - `-l LISTFILE`: File with list of buckets to operate on, one per line
@@ -126,7 +126,7 @@ The timer can be customized by modifying the `OnCalendar` directive in the `.tim
 
 - Ceph RGW environment with proper access credentials (by default `client.admin`)
 - Python 3 with the Ceph `rados` bindings (e.g. `python3-rados`), and `radosgw-admin` in the `PATH`
-- Python script (`rgw-gap-list.py`) installed in `/usr/bin/`
+- Script (`rgw-gap-list`) installed in `/usr/bin/`. **Note:** Ceph's `ceph-common` package ships an older shell script with the same path (`/usr/bin/rgw-gap-list`); installing this tool replaces it, and a `ceph-common` update or reinstall may silently restore the packaged script, so re-check `/usr/bin/rgw-gap-list` after Ceph package updates.
 - Systemd service manager
 
 ## Notes
