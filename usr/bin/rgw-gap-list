@@ -630,7 +630,7 @@ class InflightTracker:
 
     def acquire(self) -> None:
         """Take a slot for a new operation, blocking while all are in use."""
-        self.slots.acquire()
+        self.slots.acquire()  # pylint: disable=consider-using-with  # released by another thread
         with self.cond:
             self.inflight += 1
 
