@@ -2231,7 +2231,9 @@ def main() -> None:
                         help="Remove all sync, results and leftover lock objects, then Exit. Used to clear all synchronized "
                              "bucket status data and gap results.  Refused while other processes are active.")
     parser.add_argument("-g", "--gaps",  default = False, action="store_true", help="Dump the gap results from RADOS object contents.  All other options are ignore ( except -j )")
-    parser.add_argument("-i", "--inflight",  default = 15000, type=int, help="Maximum number of in-flight ops to allow without a response.  Default: 15000")
+    parser.add_argument("-i", "--inflight",  default = 15000, type=int,
+                        help="Maximum number of in-flight ops to allow without a response.  With -x, the number of "
+                             "objects being verified, each with one stat per data pool.  Default: 15000")
     parser.add_argument("-l", "--listfile", default = '', help="Optional: Bucket list file, should be one bucket name per line.")
     parser.add_argument("-m", "--match", default = '', help="Specify a prefix match for the object names.  Only objects matching this prefix will be checked for gaps.")
     # Deprecated no-op: buckets are no longer randomized.  Still accepted so existing

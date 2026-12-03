@@ -80,7 +80,8 @@ Options
 
 .. option:: -i INFLIGHT, --inflight INFLIGHT
 
-   Maximum number of in-flight ops to allow without a response. 
+   Maximum number of in-flight ops to allow without a response. With -x,
+   the number of objects being verified, each with one stat per data pool.
    Default: 15000.
 
 .. option:: -l LISTFILE, --listfile LISTFILE
