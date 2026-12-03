@@ -12,6 +12,8 @@ v5.6: Correctness, coordination and robustness fixes:
         - Skipping a bucket no longer reads the whole process list: the bucket's
           own state decides, then the lock; the list is read only to name the
           holder of a busy lock
+        - Stat results are handled as they complete, via aio callbacks, rather
+          than waited on in submission order ( scan and '-x' verify )
         - Fixed a deadlock and lost gaps when an object had to be checked in
           more than one data pool; only ENOENT counts as a gap (other stat
           errors are retried, then mark the bucket scan FAILED)
@@ -371,6 +373,29 @@ class CephClusterConnection:
 
         return stat_ops
 
+    def aio_stat_pool(self, object_name: str, idx: int, oncomplete) -> None:
+        """
+        Asynchronously stat an object in data pool idx, calling
+        oncomplete(completion, size, mtime) on a librados thread when it completes.
+        completion.get_return_value() is 0 if the object exists, else a negative errno.
+
+        Args:
+            object_name (str): Name of the object to stat
+            idx (int): Index of the data pool in pool_ioctl
+            oncomplete: Completion callback; must not block
+        """
+        self.pool_ioctl[idx].aio_stat(object_name, oncomplete)
+
+    def aio_stat_first_pool(self, object_name: str, oncomplete) -> None:
+        """
+        Asynchronously stat an object in the first data pool; see aio_stat_pool.
+
+        Args:
+            object_name (str): Name of the object to stat
+            oncomplete: Completion callback; must not block
+        """
+        self.aio_stat_pool(object_name, 0, oncomplete)
+
     def write_syncpool_object_data(self, object_name: str = "", contents: Union[str,bytes] = "") -> None:
         """
         Write data to an object in the sync pool.
@@ -590,6 +615,41 @@ class CephClusterConnection:
                 logger.info("Primary results object not found: %s", object_name)
 
 # End class CephClusterConnection
+
+class InflightTracker:
+    """
+    Limits and counts stat operations in flight.  acquire() blocks the submitting
+    thread at the limit; release() is called once per operation when it is fully
+    resolved, from any thread; wait_idle() blocks until none are in flight.
+    qsize() reports the count, so the heartbeat can treat it like the old queue.
+    """
+    def __init__(self, limit: int) -> None:
+        self.slots = threading.BoundedSemaphore(limit)
+        self.cond = threading.Condition()
+        self.inflight = 0
+
+    def acquire(self) -> None:
+        """Take a slot for a new operation, blocking while all are in use."""
+        self.slots.acquire()  # pylint: disable=consider-using-with  # released by another thread
+        with self.cond:
+            self.inflight += 1
+
+    def release(self) -> None:
+        """Mark one operation resolved."""
+        with self.cond:
+            self.inflight -= 1
+            if self.inflight == 0:
+                self.cond.notify_all()
+        self.slots.release()
+
+    def wait_idle(self) -> None:
+        """Block until every acquired operation has been released."""
+        with self.cond:
+            self.cond.wait_for(lambda: self.inflight == 0)
+
+    def qsize(self) -> int:
+        """Operations currently in flight."""
+        return self.inflight
 
 class CephGapScanner:
     """
@@ -1369,61 +1429,71 @@ class CephGapScanner:
         if not bucket_list:
             bucket_list = list(self.read_gap_header(cache = True))
 
-        if verify:
-            op_queue = queue.Queue(maxsize=self.max_inflight)
-            results_lock = threading.Lock()
+        # Verify: every pool is stat'd at once, each with a callback, and the callback
+        # that delivers an object's last result resolves it.  Callbacks run on
+        # librados threads and only take results_lock briefly, so nothing blocks
+        # there.  At most max_inflight objects are being verified at a time.
+        results_lock = threading.Lock()
+        tracker = InflightTracker(self.max_inflight) if verify else None
+        pool_count = len(self.ceph.pool_ioctl)
 
-            def verify_processor():
-                nonlocal verify_errors
-                while True:
-                    op_obj = op_queue.get()
-                    if op_obj is None:
-                        op_queue.task_done()
-                        break
+        def resolve(bucket: str, obj_name: str, rados_obj: str, results: List[int]) -> None:
+            """Apply one object's stat results ( called with results_lock held )."""
+            nonlocal found_count, verify_errors
+            if 0 in results:
+                logger.debug("Found %s", rados_obj)
+                found_count += 1
+                if bucket in gap_results and obj_name in gap_results[bucket]:
+                    missing = gap_results[bucket][obj_name]['missing_rados_objects']
+                    if rados_obj in missing:
+                        missing.remove(rados_obj)
+                    if not missing:
+                        del gap_results[bucket][obj_name]
+                    if not gap_results[bucket]:
+                        del gap_results[bucket]
+            elif len(results) < pool_count or any(r != -errno.ENOENT for r in results):
+                # Not confirmed missing either: leave it listed, but say so.
+                verify_errors += 1
+                logger.error("Unable to verify %s, stat results: %s", rados_obj, results)
 
-                    # Keep draining the queue even if one check fails, or the
-                    # submitting thread blocks forever on put().
+        def verify_object(bucket: str, obj_name: str, rados_obj: str) -> None:
+            """Submit the stats for one object; it is resolved when its last result arrives."""
+            state = {"results": [], "expected": None, "resolved": False}
+
+            def finish_if_complete() -> None:
+                # Called with results_lock held: resolve exactly once, when every
+                # submitted stat has reported.
+                if not state["resolved"] and state["expected"] is not None and len(state["results"]) == state["expected"]:
+                    state["resolved"] = True
                     try:
-                        verify_one(op_obj)
-                    except Exception as e:  # pylint: disable=broad-except
-                        with results_lock:
-                            verify_errors += 1
-                        logger.error("Error verifying %s: %s", op_obj.get('rados_object'), e)
+                        resolve(bucket, obj_name, rados_obj, state["results"])
+                    finally:
+                        tracker.release()
 
-                    op_queue.task_done()
+            def on_stat(completion, _size, _mtime) -> None:
+                try:
+                    rv = completion.get_return_value()
+                except Exception:  # pylint: disable=broad-exception-caught  # never raise into librados
+                    rv = -errno.EIO
+                with results_lock:
+                    state["results"].append(rv)
+                    try:
+                        finish_if_complete()
+                    except Exception as e:  # pylint: disable=broad-exception-caught
+                        logger.error("Error verifying %s: %s", rados_obj, e)
 
-            def verify_one(op_obj):
-                """Check one verify op and drop the gap if the object now exists."""
-                nonlocal found_count, verify_errors
-                results = self.wait_stat_ops(op_obj['stat_op'])
-
-                if 0 not in results and any(r != -errno.ENOENT for r in results):
-                    # Not confirmed missing either: leave it listed, but say so.
-                    with results_lock:
-                        verify_errors += 1
-                    logger.error("Unable to verify %s, stat results: %s", op_obj['rados_object'], results)
-
-                # If any pool returned 0, the object was found
-                if 0 in results:
-                    logger.debug("Found %s", op_obj['rados_object'])
-
-                    # Thread-safe deletion of resolved gaps
-                    with results_lock:
-                        found_count += 1
-                        bucket = op_obj['bucket_name']
-                        obj_name = op_obj['object_name']
-                        rados_obj = op_obj['rados_object']
-
-                        if bucket in gap_results and obj_name in gap_results[bucket]:
-                            if rados_obj in gap_results[bucket][obj_name]['missing_rados_objects']:
-                                gap_results[bucket][obj_name]['missing_rados_objects'].remove(rados_obj)
-                            if len(gap_results[bucket][obj_name]['missing_rados_objects']) == 0:
-                                del gap_results[bucket][obj_name]
-                            if len(gap_results[bucket]) == 0:
-                                del gap_results[bucket]
-
-            processor_thread = threading.Thread(target=verify_processor, daemon=True)
-            processor_thread.start()
+            tracker.acquire()
+            submitted = 0
+            try:
+                for idx in range(pool_count):
+                    self.ceph.aio_stat_pool(rados_obj, idx, on_stat)
+                    submitted += 1
+            finally:
+                # Fewer results than pools ( submission failed part way ) is reported
+                # as unverified by resolve().
+                with results_lock:
+                    state["expected"] = submitted
+                    finish_if_complete()
 
         try:
             for bucket_name in bucket_list:
@@ -1438,20 +1508,16 @@ class CephGapScanner:
                     gap_results[bucket_name] = bucket_gap_results
 
                 if verify:
-                    # Iterate over copies: the processor thread removes entries as they are found
-                    for object_name, object_data in list(bucket_gap_results.items()):
-                        for rados_object in list(object_data["missing_rados_objects"]):
-                            logger.debug("Verifying %s", rados_object)
-                            op_queue.put({
-                                "stat_op": self.ceph.async_stat_datapool_object(rados_object),
-                                "bucket_name": bucket_name,
-                                "rados_object": rados_object,
-                                "object_name": object_name
-                            })
+                    # Iterate over copies: callbacks remove entries as objects are found
+                    with results_lock:
+                        to_verify = [(object_name, rados_object) for object_name, object_data in bucket_gap_results.items()
+                                     for rados_object in object_data["missing_rados_objects"]]
+                    for object_name, rados_object in to_verify:
+                        logger.debug("Verifying %s", rados_object)
+                        verify_object(bucket_name, object_name, rados_object)
         finally:
             if verify:
-                op_queue.put(None)
-                processor_thread.join()
+                tracker.wait_idle()   # Every submitted object resolved before reporting
 
         if self.json:
             dump_object = {"active_processes": bool(len(running_hosts) > 0), "verified": verify }
@@ -1855,34 +1921,51 @@ class CephGapScanner:
         self.update_bucket(bucket_name, { "bucket_object_count": self.bucket_object_count } )
         self.touch_sync_state(bucket_name, 0, 0)
 
-        # Initialize thread-safe queue to manage in-flight operations natively
-        op_queue = queue.Queue(maxsize=self.max_inflight)
+        # Stats complete in any order and are handled as they complete, rather than
+        # waited on in submission order ( where one slow stat held up all behind it ):
+        # - The main thread takes a slot ( at most max_inflight in flight ) and submits
+        #   the first-pool stat with a callback.
+        # - The callback runs on a librados thread and must not block: if the object
+        #   exists ( nearly always ) it just frees the slot; otherwise it hands the
+        #   completion to the resolver.
+        # - The resolver thread does everything that can block or touches results:
+        #   checking the remaining pools, retries, and recording gaps.  It is the only
+        #   thread that writes results, as before.
+        tracker = InflightTracker(self.max_inflight)
+        unresolved = queue.SimpleQueue()
 
-        def result_processor():
-            while True:
-                op_obj = op_queue.get()
-                if op_obj is None:  # Sentinel value to exit
-                    op_queue.task_done()
-                    break
-
-                # This thread must never put onto op_queue (it is the only consumer
-                # of a bounded queue), and must keep draining it even if a check
-                # fails, or the submitting thread blocks forever.
+        def make_callback(rados_object: str, user_object: str):
+            def on_stat(completion, _size, _mtime) -> None:
                 try:
-                    self.check_aio_result(op_obj)
-                except Exception as e:  # pylint: disable=broad-except
+                    if completion.get_return_value() == 0:
+                        tracker.release()
+                        return
+                except Exception:  # pylint: disable=broad-exception-caught  # never raise into librados
+                    pass
+                unresolved.put((completion, rados_object, user_object))
+            return on_stat
+
+        def resolver() -> None:
+            while True:
+                item = unresolved.get()
+                if item is None:
+                    break
+                completion, rados_object, user_object = item
+                try:
+                    self.check_aio_result({"stat_op": [completion], "rados_object": rados_object,
+                                           "bucket": bucket_name, "user_object": user_object, "poolidx": 0})
+                except Exception as e:  # pylint: disable=broad-exception-caught
                     self.bucket_stat_errors += 1
-                    logger.error("Error checking %s: %s", op_obj.get('rados_object'), e)
+                    logger.error("Error checking %s: %s", rados_object, e)
+                finally:
+                    tracker.release()
 
-                op_queue.task_done()
-
-        # Start consumer thread
-        processor_thread = threading.Thread(target=result_processor, daemon=True)
-        processor_thread.start()
+        resolver_thread = threading.Thread(target=resolver, daemon=True)
+        resolver_thread.start()
         with self.sync_state_lock:
             self.current_bucket_start = start_time
             self.rate_last_time, self.rate_last_count, self.current_rate = start_time, 0, 0.0  # Rate restarts per bucket
-            self.current_op_queue = op_queue  # Lets the heartbeat report progress and the live queue size
+            self.current_op_queue = tracker  # Lets the heartbeat report progress and the in-flight count
         malformed_lines = 0
 
         try:
@@ -1906,19 +1989,18 @@ class CephGapScanner:
                     bucket_rados_obj_count += 1
                     self.current_rados_obj_count = bucket_rados_obj_count  # Reported by the heartbeat
 
-                    # Add initial op to the queue. put() will naturally block if maxsize is reached
-                    op_obj = {
-                        "stat_op": self.ceph.async_stat_datapool_object(object_data[0], 0),
-                        "rados_object": object_data[0],
-                        "bucket": bucket_name,
-                        "user_object": object_data[2],
-                        "poolidx": 0
-                    }
-                    op_queue.put(op_obj)
+                    tracker.acquire()   # Blocks while max_inflight stats are outstanding
+                    try:
+                        self.ceph.aio_stat_first_pool(object_data[0], make_callback(object_data[0], object_data[2]))
+                    except BaseException:
+                        tracker.release()   # Never submitted: no callback will free its slot
+                        raise
         finally:
-            # Always stop the consumer, even if submission raised, so it is not left behind.
-            op_queue.put(None)
-            processor_thread.join()
+            # Always wait for every submitted stat to be resolved, even if submission
+            # raised: callbacks still reference this bucket's state.  Then stop the resolver.
+            tracker.wait_idle()
+            unresolved.put(None)
+            resolver_thread.join()
             with self.sync_state_lock:
                 self.current_op_queue = None
                 self.current_rate = 0.0  # Not scanning: don't keep reporting the last bucket's rate
