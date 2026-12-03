@@ -195,12 +195,15 @@ Repeated data
 On some Ceph versions an S3 CopyObject writes a damaged copy: from
 ``rgw_get_obj_max_req_size`` bytes on ( the period, 4 MiB by default ), the
 data of its head RADOS object repeats its first period bytes over and over,
-while it keeps the source's size and ETag.  It was seen on Ceph 20.2.1 with
-``rgw_max_chunk_size`` 16M and ``rgw_get_obj_max_req_size`` 4M.
+while it keeps the source's size and ETag.  It was reported ( issue #16 ) on a
+cluster running 20.2.1 with ``rgw_max_chunk_size`` 16M and
+``rgw_get_obj_max_req_size`` 4M; upstream 20.2.1 does not have the bug, so
+that is likely a build carrying the backport.
 
 The cause is ``DataProcessorFilter::handle_data`` ( ``src/rgw/rgw_op.h`` ),
 which copied each read from the start of its buffer instead of from its offset
-in it ( fixed upstream in Ceph commit dfdbb84a19c ).  A copy that goes through
+in it ( introduced by Ceph commit 81145b1a129, Tentacle backport
+37695c70d5b; fixed by dfdbb84a19c, Tentacle backport 1be6f3a596e ).  A copy that goes through
 it reads the source's head from one prefetched buffer, a period at a time, so
 each read after the first copies the first period again; tails are read into
 buffers of their own and are never damaged.  Damage needs
@@ -212,9 +215,13 @@ normally copied by copying its head directly and sharing its tails, and is not
 damaged; only when the copy has to rewrite the data ( another placement rule,
 storage class or data pool; encryption or compression applied by the copy; a
 source without a tail tag ) is its head damaged, from the period to
-``rgw_max_chunk_size``.  Multipart objects are not affected.  Check the RGW
-versions the cluster runs, and has run, against the Ceph release notes and
-tracker.
+``rgw_max_chunk_size``.  Multipart objects are not affected.
+
+Affected upstream releases: 20.2.3 and 20.2.4 ( Tentacle; fixed in 20.2.5 )
+and 21.0.0 ( development; fixed in 21.0.1 ).  19.x and 20.0.0 to 20.2.2 are
+not affected.  Downstream builds may carry the backports under other version
+numbers.  Copies made while the cluster ran an affected version stay damaged
+after an upgrade: check every RGW version the cluster has run.
 
 With --check-repeat, each single-part object whose head is larger than the
 period has 64 KiB read at offset 0 and at the period; only if those match is

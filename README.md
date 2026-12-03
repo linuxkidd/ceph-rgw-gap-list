@@ -40,16 +40,26 @@ All instances should run the same version: older versions do not take the locks.
 
 ## Repeated Data Detection (CopyObject Damage, issue #16)
 
-On some Ceph versions an S3 CopyObject writes a damaged copy: from `rgw_get_obj_max_req_size` bytes on (the **period**, 4 MiB by default), the data of its head RADOS object repeats its first period bytes over and over. For a 10 MiB source, with `rgw_max_chunk_size` 16M, the copy is `src[0:4M] + src[0:4M] + src[0:2M]`. The copy keeps the source's size and ETag, and RGW serves the wrong data without an error (a client that checks a checksum stored at upload, such as a recent AWS CLI, fails the GET). It was seen on Ceph 20.2.1 with `rgw_max_chunk_size` 16M and `rgw_get_obj_max_req_size` 4M.
+On some Ceph versions an S3 CopyObject writes a damaged copy: from `rgw_get_obj_max_req_size` bytes on (the **period**, 4 MiB by default), the data of its head RADOS object repeats its first period bytes over and over. For a 10 MiB source, with `rgw_max_chunk_size` 16M, the copy is `src[0:4M] + src[0:4M] + src[0:2M]`. The copy keeps the source's size and ETag, and RGW serves the wrong data without an error (a client that checks a checksum stored at upload, such as a recent AWS CLI, fails the GET). It was reported (issue #16) on a cluster running 20.2.1 with `rgw_max_chunk_size` 16M and `rgw_get_obj_max_req_size` 4M; upstream 20.2.1 does not have the bug, so that is likely a build carrying the backport below.
 
-The cause is `DataProcessorFilter::handle_data` (`src/rgw/rgw_op.h`), which copied each read from the start of its buffer (`bl.begin()`) instead of from its offset in it (`bl.begin(bl_ofs)`). It was fixed upstream in Ceph commit dfdbb84a19c. A copy that goes through this filter reads the source's head from a single prefetched buffer, `rgw_get_obj_max_req_size` bytes at a time, so each read after the first copies the first period again. Tail RADOS objects are read into buffers of their own and are never damaged. So:
+The cause is `DataProcessorFilter::handle_data` (`src/rgw/rgw_op.h`), which copied each read from the start of its buffer (`bl.begin()`) instead of from its offset in it (`bl.begin(bl_ofs)`). It came in with Ceph commit 81145b1a129 (`rgw: introduce DataProcessorFilter`; Tentacle backport 37695c70d5b) and was fixed in dfdbb84a19c (Tentacle backport 1be6f3a596e). A copy that goes through this filter reads the source's head from a single prefetched buffer, `rgw_get_obj_max_req_size` bytes at a time, so each read after the first copies the first period again. Tail RADOS objects are read into buffers of their own and are never damaged. So:
 
 - Damage needs `rgw_max_chunk_size` larger than `rgw_get_obj_max_req_size`. With both at their 4M default, no head is larger than the period.
 - A single-part object larger than the period and no larger than `rgw_max_chunk_size` (all head, no tail) is damaged from the period to its end. A copy onto itself damages the original.
 - A larger single-part object (a head and tails) is normally copied by copying its head directly and sharing its tails, and is not damaged. Only when the copy has to rewrite the data (another placement rule, storage class or data pool; encryption or compression applied by the copy; a source without a tail tag) is its head damaged, from the period to `rgw_max_chunk_size`. Its tails are not.
 - Multipart objects are not affected: their head holds no data.
 
-Check the RGW versions your cluster runs, and has run, against the Ceph release notes and tracker.
+Affected upstream releases:
+
+| Release | Status |
+|---|---|
+| 19.x (Squid), 20.0.0 – 20.2.2 | not affected |
+| **20.2.3, 20.2.4** (Tentacle) | **affected** |
+| 20.2.5 and later | fixed |
+| **21.0.0** (development) | **affected** |
+| 21.0.1 and later | fixed |
+
+Downstream builds may carry the backports under other version numbers. Copies made while the cluster ran an affected version stay damaged after an upgrade: check the RGW versions your cluster has run, not only the current one.
 
 The check reads data, so it is opt-in:
 
