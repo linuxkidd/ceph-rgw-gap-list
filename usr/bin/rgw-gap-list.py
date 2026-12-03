@@ -2,10 +2,26 @@
 
 """
 By: Michael J. Kidd (linuxkidd)
-Last Revision: 2026-11-05
-Version: 5.5
+Last Revision: 2026-12-02
+Version: 5.5.2
 
 ## Major version change log
+v5.5.2: Correctness, coordination and robustness fixes:
+        - Fixed a deadlock and lost gaps when an object had to be checked in
+          more than one data pool; only ENOENT counts as a gap (other stat
+          errors are retried, then mark the bucket scan FAILED)
+        - Failed 'radosgw-admin' calls mark a bucket FAILED instead of clean
+        - Gaps split across results objects are merged, not overwritten
+        - Per-bucket exclusive RADOS locks: a bucket is never scanned twice
+        - Startup lock serializes sync object setup / reset / deletion
+        - Timer-based heartbeat (every 10s) replaces the every-10k-objects
+          status update; status includes objects/s, stored per bucket too
+        - Bucket list is streamed (flat memory use), no longer randomized;
+          '-n' is accepted but ignored
+        - Fixed FQDN hostnames, '-d' without sync objects, '--promexport'
+          shard count and format, and time formatting in reports
+        - '-N' short option for '--namespace'; empty / whitespace only '-b',
+          '-e' and '-p' values mean the default
 v5.3: Add client name/keyring support
 v5.2: Added prometheus exporter
 v5: Now multi-threaded ( separate submit / process threads )
@@ -34,8 +50,7 @@ drawbacks:
 This python version attempts to address these shortcoming in the following way:
 1. It runs on a per-bucket basis and generates usable output for each bucket
    along the way.
-2. When ran without any bucket constraints ( either bucket list, or list file ),
-   this script maintains state synchronization using dedicated objects in the
+2. This script maintains state synchronization using dedicated objects in the
    bucket index pool in the 'rgw-gap-list' namespace (by default).
 3. Since the state is synchronized via Ceph RADOS... multiple instances can be
    running in parallel, even across different hosts!
@@ -53,8 +68,9 @@ Usage can be had by passing '--help' to the script.
   the prior scan stale ( after the # seconds value ) - use 1 to force rescan
   everything.
 - You can wipe out the synchronized state data by passing '-d'
-- Passing any bucket constraints ( -b or -l ) ignores the synchronized state!!
-  -- NOTE -- Read the above line again.
+- Bucket constraints ( -b or -l ) still use the synchronized state: buckets
+  scanned within the max age ( -a ) are skipped, so use '-a 1' to force a
+  rescan of the listed buckets.
 - The bucket data pool(s) and the sync state pool can be overridden with '-p'
   and '-s', respectively.
   -- NOTE -- If you don't use the same pools on all instances of this script,
@@ -63,26 +79,35 @@ Usage can be had by passing '--help' to the script.
 - You can limit the objects to only those matching a given prefix using the
   '-m' parameter.
 - The '-g', '-r' and '-x' parameters support json output by adding '-j' flag.
+- A bucket whose scan could not be completed reliably ( radosgw-admin failure,
+  persistent RADOS stat errors ) is reported as FAILED by '-r' and is rescanned
+  on the next run.
+- While scanning, each process logs ( with '-vv' ) and publishes its status
+  every 10 seconds, including the objects/s rate over that interval; '-r'
+  shows it for running processes, and the whole-bucket rate for completed ones.
 
-## Known Issues:
-- If two separate instances attempt to start processing the same bucket in
-  a very narrow window ( < 50ms, but the exact value depends on a lot of
-  variables ), they may both succeed in starting the process, instead of one
-  winning the race to push the sync object omap update and blocking the other.
-  This has no real impact aside from doubling any gap objects listed in the
-  results and having two threads processing the same bucket.
+## Bucket claiming:
+- Each bucket is claimed with an exclusive RADOS lock on 'lock.<bucket>' in the
+  sync namespace before it is scanned, so only one instance can scan a bucket
+  at a time.  The lock is renewed by the heartbeat and expires after 120s if
+  the holder dies; '-d' removes any lock objects left by crashed instances.
+- Creating, resizing and deleting the sync objects is serialized by a startup
+  lock ('sync-init'), so instances started at the same moment don't race.
 
 Enjoy!
 """
 
 import argparse
+import contextlib
 from datetime import datetime
+import errno
 import hashlib
 import io
 import json
 import logging
 import os
 import queue
+import random
 import re
 import signal
 import subprocess
@@ -90,7 +115,7 @@ import sys
 import threading
 import time
 from types import FrameType
-from typing import List, Dict, Optional, Tuple, Union
+from typing import Iterator, List, Dict, Optional, Tuple, Union
 import rados
 
 LOG_LEVELS = [ 50, 30, 20, 10 ]
@@ -104,6 +129,11 @@ def signal_handler(sig: int, _frame: Optional[FrameType]) -> None:
 
 signal.signal(signal.SIGINT, signal_handler)
 signal.signal(signal.SIGTERM, signal_handler)
+
+class BucketListError(Exception):
+    """
+    Raised when 'radosgw-admin bucket list' fails or its output cannot be parsed.
+    """
 
 class CephClusterConnection:
     """
@@ -313,6 +343,40 @@ class CephClusterConnection:
         except rados.ObjectNotFound:
             logger.debug("Removal unnecessary, object %s not present.", object_name)
 
+    def lock_syncpool_object(self, object_name: str, lock_name: str, cookie: str, duration: int, renew: bool = False) -> bool:
+        """
+        Take (or renew) an exclusive lock on an object in the sync pool.  The object
+        is created if it does not exist.
+
+        Args:
+            object_name (str): Object to lock
+            lock_name (str): Name of the lock
+            cookie (str): Identifies this holder
+            duration (int): Seconds until the lock expires unless renewed
+            renew (bool): Renew if this holder already has it (also acquires it if free)
+
+        Returns:
+            bool: True if held by this holder, False if held by someone else
+        """
+        try:
+            self.sync_ioctl.lock_exclusive(object_name, lock_name, cookie, "rgw-gap-list bucket scan",
+                                           duration, 1 if renew else 0)  # 1 = LOCK_FLAG_MAY_RENEW
+        except rados.ObjectBusy:
+            return False
+        return True
+
+    def list_syncpool_objects(self, prefix: str = "") -> List[str]:
+        """
+        List object names in the sync pool namespace, optionally filtered by prefix.
+
+        Args:
+            prefix (str): Only return names starting with this
+
+        Returns:
+            List[str]: Matching object names
+        """
+        return [obj.key for obj in self.sync_ioctl.list_objects() if obj.key.startswith(prefix)]
+
     def write_syncpool_omap(self, object_name: str = "", key_name: str = "", contents: str = "") -> None:
         """
         Write omap to an object in the sync pool.
@@ -433,6 +497,8 @@ class CephGapScanner:
         self.bucket_object_count = 0
         self.bucket_objects_processed = 0
         self.bucket_objects_with_gaps = 0
+        self.bucket_gap_objects = set()
+        self.bucket_stat_errors = 0
         self.ceph = localceph
         self.gap_header_data = None
         self.json = False
@@ -440,7 +506,6 @@ class CephGapScanner:
         self.max_age = 7 * 86400
         self.max_inflight = 15000
         self.processed_bucket_count = 0
-        self.report_every_x_object_count = 10000
         self.results = {}
         self.shard_count = 1
         self.skipped_bucket_count = 0
@@ -455,6 +520,31 @@ class CephGapScanner:
         self.BUCKET_STATS_COMMAND = ['radosgw-admin', 'bucket', 'stats']
         self.RESULTS_OBJECT_NAME = "results"
         self.SYNC_OBJECT_NAME = "sync"
+        self.STAT_RETRIES = 3          # Retries for stat errors other than ENOENT
+        self.STAT_RETRY_DELAY = 1.0    # Seconds, multiplied by the attempt number
+        self.HEARTBEAT_INTERVAL = 10   # Seconds between sync state refreshes / status logs while scanning
+        self.HEARTBEAT_STALE_SECONDS = 120  # A process not seen for this long is considered dead
+        self.LOCK_OBJECT_PREFIX = "lock."   # Per-bucket scan lock objects: lock.<bucket>
+        self.LOCK_NAME = "rgw-gap-list-scan"
+        self.STARTUP_LOCK_OBJECT = "sync-init"  # Serializes sync object setup / reset / deletion
+        self.STARTUP_LOCK_SECONDS = 120         # Expiry if the holder dies; renewed during long setups
+        self.STARTUP_LOCK_RENEW_EVERY = 30      # Seconds between renewals while holding it
+        self.STARTUP_LOCK_MAX_WAIT = 600        # Give up waiting for another process's setup after this
+        self.startup_lock_renewed = None        # Last renewal time while held, else None
+
+        # Last reported progress, re-published by the heartbeat thread
+        self.current_bucket = ''
+        self.current_rados_obj_count = 0
+        self.current_qsize = 0
+        self.current_op_queue = None
+        self.current_bucket_start = 0.0
+        self.current_rate = 0.0        # RADOS objects/s submitted during the last heartbeat interval
+        self.rate_last_time = 0.0      # Time and count at the previous heartbeat, for the rate
+        self.rate_last_count = 0
+        self.current_lock_bucket = None
+        self.sync_state_lock = threading.Lock()
+        self.heartbeat_stop = threading.Event()
+        self.heartbeat_thread = None
 
     def __enter__(self):
         """
@@ -476,7 +566,165 @@ class CephGapScanner:
             exc_val: Exception value (if any)
             exc_tb: Exception traceback (if any)
         """
+        # Stop the heartbeat first, or it could re-add our key after it is removed.
+        self.stop_heartbeat()
         self.rm_sync_state()
+
+    def start_heartbeat(self) -> None:
+        """
+        Start a thread that refreshes this process's sync state every
+        HEARTBEAT_INTERVAL seconds, so liveness does not depend on scan progress
+        (slow stats, long 'bucket stats' calls, or '-m' skipping most objects).
+        """
+        if self.heartbeat_thread is not None:
+            return
+        self.heartbeat_stop.clear()
+        self.heartbeat_thread = threading.Thread(target=self.heartbeat_func, daemon=True)
+        self.heartbeat_thread.start()
+
+    def stop_heartbeat(self) -> None:
+        """
+        Stop the heartbeat thread, if running.
+        """
+        if self.heartbeat_thread is None:
+            return
+        self.heartbeat_stop.set()
+        self.heartbeat_thread.join()
+        self.heartbeat_thread = None
+
+    def bucket_lock_object(self, bucket_name: str) -> str:
+        """
+        Name of the RADOS object holding a bucket's scan lock.
+        """
+        return f"{self.LOCK_OBJECT_PREFIX}{bucket_name}"
+
+    def acquire_bucket_lock(self, bucket_name: str) -> bool:
+        """
+        Atomically claim a bucket for scanning with an exclusive RADOS lock.  The lock
+        expires after HEARTBEAT_STALE_SECONDS unless renewed by the heartbeat, so a
+        crashed process cannot hold a bucket forever.
+
+        Args:
+            bucket_name (str): Name of the bucket
+
+        Returns:
+            bool: True if this process now holds the lock
+        """
+        with self.sync_state_lock:
+            if not self.ceph.lock_syncpool_object(self.bucket_lock_object(bucket_name), self.LOCK_NAME,
+                                                  f"{self.MYHOST}.{self.MYPID}", self.HEARTBEAT_STALE_SECONDS):
+                return False
+            self.current_lock_bucket = bucket_name
+        return True
+
+    def release_bucket_lock(self, bucket_name: str) -> None:
+        """
+        Release a bucket's scan lock by removing its lock object.
+
+        The object is removed while the lock is held (re-confirmed by a renew), never
+        unlocked first: an unlock followed by a remove would let another process take
+        the lock in between and then have its lock object deleted.
+
+        Args:
+            bucket_name (str): Name of the bucket
+        """
+        with self.sync_state_lock:
+            # Stop heartbeat renewals before the object goes away, or a renew could re-create it.
+            self.current_lock_bucket = None
+            self.release_lock_object(self.bucket_lock_object(bucket_name), self.HEARTBEAT_STALE_SECONDS)
+
+    def release_lock_object(self, lock_object: str, duration: int) -> None:
+        """
+        Release a lock held by this process by removing its lock object.
+
+        The object is removed while the lock is held (re-confirmed by a renew), never
+        unlocked first: an unlock followed by a remove would let another process take
+        the lock in between and then have its lock object deleted.
+
+        Args:
+            lock_object (str): The lock object
+            duration (int): The lock's duration, used for the renew
+        """
+        try:
+            if self.ceph.lock_syncpool_object(lock_object, self.LOCK_NAME, f"{self.MYHOST}.{self.MYPID}",
+                                              duration, renew=True):
+                self.ceph.remove_syncpool_object(lock_object)
+            else:
+                logger.warning("Lock on %s was taken over by another process; leaving it in place.", lock_object)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning("Failed to release lock %s (it will expire in %is): %s", lock_object, duration, e)
+
+    @contextlib.contextmanager
+    def startup_lock(self):
+        """
+        Hold the cluster-wide startup lock for the duration of a 'with' block.
+
+        Creating, resizing (reset) and deleting the sync objects all happen under this
+        lock, so processes started at the same moment cannot race each other: e.g. two
+        processes writing the sync header with different shard counts, or one process
+        resetting the sync objects while another is setting them up.  Other processes
+        wait their turn; the lock expires after STARTUP_LOCK_SECONDS if its holder dies.
+        """
+        cookie = f"{self.MYHOST}.{self.MYPID}"
+        started = time.time()
+        next_log = started
+        while not self.ceph.lock_syncpool_object(self.STARTUP_LOCK_OBJECT, self.LOCK_NAME, cookie, self.STARTUP_LOCK_SECONDS):
+            now = time.time()
+            if now - started > self.STARTUP_LOCK_MAX_WAIT:
+                logger.critical("Timed out after %is waiting for the startup lock (%s) held by another process.  Exiting.",
+                                self.STARTUP_LOCK_MAX_WAIT, self.STARTUP_LOCK_OBJECT)
+                sys.exit(1)
+            if now >= next_log:
+                logger.info("Waiting for another process to finish setting up sync objects (lock %s)...", self.STARTUP_LOCK_OBJECT)
+                next_log = now + 30
+            time.sleep(random.uniform(0.1, 0.5))  # Jitter so simultaneous starters don't retry in lockstep
+
+        logger.debug("Acquired startup lock %s after %.3fs", self.STARTUP_LOCK_OBJECT, time.time() - started)
+        self.startup_lock_renewed = time.time()
+        try:
+            yield
+        finally:
+            self.startup_lock_renewed = None
+            self.release_lock_object(self.STARTUP_LOCK_OBJECT, self.STARTUP_LOCK_SECONDS)
+
+    def renew_startup_lock(self) -> None:
+        """
+        Renew the startup lock if held and due, so a long setup (many shards) does not
+        outlive its expiry.  Cheap to call from loops.
+        """
+        if self.startup_lock_renewed is None or time.time() - self.startup_lock_renewed < self.STARTUP_LOCK_RENEW_EVERY:
+            return
+        if not self.ceph.lock_syncpool_object(self.STARTUP_LOCK_OBJECT, self.LOCK_NAME, f"{self.MYHOST}.{self.MYPID}",
+                                              self.STARTUP_LOCK_SECONDS, renew=True):
+            logger.critical("Lost the startup lock %s to another process during setup.  Exiting.", self.STARTUP_LOCK_OBJECT)
+            sys.exit(1)
+        self.startup_lock_renewed = time.time()
+
+    def heartbeat_func(self) -> None:
+        """
+        Heartbeat thread body: re-publish the last known progress with a fresh epoch.
+        """
+        while not self.heartbeat_stop.wait(self.HEARTBEAT_INTERVAL):
+            try:
+                with self.sync_state_lock:
+                    op_queue = self.current_op_queue
+                    if op_queue is not None:
+                        now = time.time()
+                        count = self.current_rados_obj_count
+                        interval = now - self.rate_last_time
+                        self.current_rate = (count - self.rate_last_count) / interval if interval > 0 else 0.0
+                        self.rate_last_time, self.rate_last_count = now, count
+                        self.current_qsize = op_queue.qsize()
+                        self.output_status(self.current_bucket, count, now - self.current_bucket_start,
+                                           self.current_qsize, self.current_rate, interval)
+                    self.write_sync_state()
+                    if self.current_lock_bucket is not None:
+                        lock_object = self.bucket_lock_object(self.current_lock_bucket)
+                        if not self.ceph.lock_syncpool_object(lock_object, self.LOCK_NAME, f"{self.MYHOST}.{self.MYPID}",
+                                                              self.HEARTBEAT_STALE_SECONDS, renew=True):
+                            logger.error("Lost the scan lock on %s to another process.", lock_object)
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning("Heartbeat failed to update sync state or renew lock: %s", e)
 
     def hash_bucket_name(self,bucket_name: str) -> int:
         """
@@ -524,6 +772,7 @@ class CephGapScanner:
             self.touch_sync_state('', 0)
 
         for i in range(shard_count):
+            self.renew_startup_lock()
             if self.ceph.stat_syncpool_object(f"{self.SYNC_OBJECT_NAME}.{i}"):
                 logger.debug("Found sync object: %s.%i", self.SYNC_OBJECT_NAME, i)
             else:
@@ -541,10 +790,22 @@ class CephGapScanner:
             rados_obj_count (int): Count of RADOS objects processed
             qsize (int): The number of RADOS stat calls in queue
         """
-        sync_state = { "epoch": round(time.time(),3), "current_bucket": bucket_name, "bucket_object_count": self.bucket_object_count,
-                        "bucket_objects_processed": self.bucket_objects_processed, "rados_obj_count": rados_obj_count, 
+        with self.sync_state_lock:
+            self.current_bucket = bucket_name
+            self.current_rados_obj_count = rados_obj_count
+            self.current_qsize = qsize
+            self.write_sync_state()
+
+    def write_sync_state(self) -> None:
+        """
+        Write this process's sync state from the current_* progress values.
+        Callers must hold sync_state_lock.
+        """
+        sync_state = { "epoch": round(time.time(),3), "current_bucket": self.current_bucket, "bucket_object_count": self.bucket_object_count,
+                        "bucket_objects_processed": self.bucket_objects_processed, "rados_obj_count": self.current_rados_obj_count,
                         "bucket_objects_with_gaps": self.bucket_objects_with_gaps, "gap_count": self.bucket_gap_count, 
-                        "bucket_counter": self.processed_bucket_count, "queue_size": qsize, 
+                        "bucket_counter": self.processed_bucket_count, "queue_size": self.current_qsize,
+                        "objects_per_sec": round(self.current_rate, 1),
                         "total_buckets": self.total_bucket_count, "bucket_gap_results_obj_count": self.bucket_gap_results_obj_count }
         self.ceph.write_syncpool_omap(self.SYNC_OBJECT_NAME, f"{self.MYHOST}.{self.MYPID}" , json.dumps(sync_state))
 
@@ -566,19 +827,25 @@ class CephGapScanner:
             sys.exit(1)
 
         logger.critical("Deleting sync objects...")
-        try:
-            self.ceph.stat_syncpool_object(self.SYNC_OBJECT_NAME)
-        except rados.ObjectNotFound:
-            pass
-        else:
-            self.shard_count = self.ceph.read_syncpool_object_data(self.SYNC_OBJECT_NAME)["shard_count"]
+        if self.ceph.stat_syncpool_object(self.SYNC_OBJECT_NAME):
+            sync_header = self.ceph.read_syncpool_object_data(self.SYNC_OBJECT_NAME)
+            if isinstance(sync_header, dict) and "shard_count" in sync_header:
+                self.shard_count = sync_header["shard_count"]
+            else:
+                logger.error("Primary sync object %s has no valid shard_count, deleting shards up to %i.", self.SYNC_OBJECT_NAME, self.shard_count)
             logger.info("Deleting primary sync object: %s", self.SYNC_OBJECT_NAME)
             self.ceph.remove_syncpool_object(self.SYNC_OBJECT_NAME)
 
         for i in range(self.shard_count):
+            self.renew_startup_lock()
             if self.ceph.stat_syncpool_object(f"{self.SYNC_OBJECT_NAME}.{i}"):
                 logger.info("Deleting sync object: %s.%i", self.SYNC_OBJECT_NAME, i)
                 self.ceph.remove_syncpool_object(f"{self.SYNC_OBJECT_NAME}.{i}")
+
+        # Lock objects are normally removed when a scan ends; only crashed processes leave them.
+        for lock_object in self.ceph.list_syncpool_objects(self.LOCK_OBJECT_PREFIX):
+            logger.info("Deleting leftover lock object: %s", lock_object)
+            self.ceph.remove_syncpool_object(lock_object)
 
         logger.critical("Finished deleting sync objects.")
 
@@ -635,8 +902,12 @@ class CephGapScanner:
             rados_object (str): Name of the missing RADOS object
         """
         logger.debug("Adding gap for s3://%s/%s :: %s", bucket_name, object_name, rados_object)
-        if object_name not in self.results:
+        if object_name not in self.bucket_gap_objects:
+            # Tracked per bucket (not per results object), so an S3 object whose gaps
+            # span a 4mb results object flush is only counted once.
+            self.bucket_gap_objects.add(object_name)
             self.bucket_objects_with_gaps += 1
+        if object_name not in self.results:
             self.results[object_name]={ "epoch": round(time.time(), 3), "missing_rados_objects": [ ] }
         self.results[object_name]["missing_rados_objects"].append(rados_object)
         self.bucket_gap_count += 1
@@ -751,6 +1022,26 @@ class CephGapScanner:
         self.touch_sync_state(bucket_name, rados_obj_count)
         self.bucket_gap_count = 0
 
+    def fail_bucket(self, bucket_name: str, rados_obj_count: int, error: str) -> None:
+        """
+        Mark a bucket scan as failed.  end_time stays 0, so the bucket is not
+        reported as cleanly scanned and will be rescanned on the next run.
+
+        Args:
+            bucket_name (str): Name of the bucket that was processed
+            rados_obj_count (int): Count of RADOS objects processed
+            error (str): Description of the failure
+        """
+        logger.error("Scan of bucket %s failed: %s", bucket_name, error)
+        update_data = { "end_time": 0, "failed_time": round(time.time(),3), "error": error,
+                        "gap_count": self.bucket_gap_count,
+                        "bucket_object_count": self.bucket_object_count, "rados_obj_count": rados_obj_count,
+                        "bucket_objects_processed": self.bucket_objects_processed,
+                        "bucket_objects_with_gaps": self.bucket_objects_with_gaps }
+        self.update_bucket(bucket_name, update_data)
+        self.touch_sync_state(bucket_name, rados_obj_count)
+        self.bucket_gap_count = 0
+
     def is_bucket_scanning(self, bucket_name: str) -> Union[ Dict, bool ]:
         """
         Check if a bucket is currently being scanned by another process.
@@ -780,8 +1071,8 @@ class CephGapScanner:
         """
         running_hosts = {}
         running_hosts_raw = self.ceph.read_syncpool_omap_vals(self.SYNC_OBJECT_NAME)
-        stale_host_seconds = self.report_every_x_object_count * ( 120 / 10000 )
-        # 2 minutes per 10k object count report interval
+        # Processes refresh their state every HEARTBEAT_INTERVAL seconds while scanning.
+        stale_host_seconds = self.HEARTBEAT_STALE_SECONDS
 
         for key, value in running_hosts_raw.items():
             if key == f"{self.MYHOST}.{self.MYPID}":
@@ -790,9 +1081,8 @@ class CephGapScanner:
                 # If the host has not updated the sync state, consider it stale / dead.
                 continue
 
-            key_parts = key.strip().split(".")
-            remote_host = key_parts[0]
-            remote_pid = key_parts[-1]
+            # Key is "<hostname>.<pid>", and hostname may be an FQDN containing dots.
+            remote_host, _, remote_pid = key.strip().rpartition(".")
             status = value
             if not remote_host in running_hosts and not bucket_keyed:
                 running_hosts[remote_host] = {}
@@ -854,7 +1144,25 @@ class CephGapScanner:
 
         if bucket_name in self.gap_header_data:
             for i in range(1,self.gap_header_data[bucket_name]["results_obj_count"]+1):
-                bucket_gap_results |= self.ceph.read_syncpool_object_data(f"{self.RESULTS_OBJECT_NAME}.{bucket_name}.{i}")
+                results_object = f"{self.RESULTS_OBJECT_NAME}.{bucket_name}.{i}"
+                try:
+                    object_results = self.ceph.read_syncpool_object_data(results_object)
+                except rados.ObjectNotFound:
+                    logger.error("Results object %s is missing, results for %s are incomplete.", results_object, bucket_name)
+                    continue
+                if not isinstance(object_results, dict):
+                    logger.error("Results object %s is not valid JSON, results for %s are incomplete.", results_object, bucket_name)
+                    continue
+
+                # An S3 object's gaps can span more than one results object (a flush at 4mb
+                # happens mid-object), so merge the missing lists rather than replacing them.
+                for object_name, object_data in object_results.items():
+                    if object_name in bucket_gap_results:
+                        merged = bucket_gap_results[object_name]
+                        merged["missing_rados_objects"].extend(object_data.get("missing_rados_objects", []))
+                        merged["epoch"] = max(merged.get("epoch", 0), object_data.get("epoch", 0))
+                    else:
+                        bucket_gap_results[object_name] = object_data
 
         if not cache:
             self.gap_header_data = None
@@ -880,6 +1188,7 @@ class CephGapScanner:
         gap_results = {}
         found_count = 0
         missing_count = 0
+        verify_errors = 0
 
         for obj in [self.SYNC_OBJECT_NAME, self.RESULTS_OBJECT_NAME]:
             if not self.ceph.stat_syncpool_object(obj):
@@ -897,69 +1206,91 @@ class CephGapScanner:
             results_lock = threading.Lock()
 
             def verify_processor():
-                nonlocal found_count
+                nonlocal verify_errors
                 while True:
                     op_obj = op_queue.get()
                     if op_obj is None:
                         op_queue.task_done()
                         break
 
-                    results = []
-                    for stat_op in op_obj['stat_op']:
-                        stat_op.wait_for_complete()
-                        results.append(stat_op.get_return_value())
-
-                    # If all specified pools returned 0, the object was found
-                    if len(results) > 0 and results.count(0) > 0:
-                        logger.debug("Found %s", op_obj['rados_object'])
-
-                        # Thread-safe deletion of resolved gaps
+                    # Keep draining the queue even if one check fails, or the
+                    # submitting thread blocks forever on put().
+                    try:
+                        verify_one(op_obj)
+                    except Exception as e:  # pylint: disable=broad-except
                         with results_lock:
-                            found_count += 1
-                            bucket = op_obj['bucket_name']
-                            obj_name = op_obj['object_name']
-                            rados_obj = op_obj['rados_object']
-
-                            if bucket in gap_results and obj_name in gap_results[bucket]:
-                                if rados_obj in gap_results[bucket][obj_name]['missing_rados_objects']:
-                                    gap_results[bucket][obj_name]['missing_rados_objects'].remove(rados_obj)
-                                if len(gap_results[bucket][obj_name]['missing_rados_objects']) == 0:
-                                    del gap_results[bucket][obj_name]
-                                if len(gap_results[bucket]) == 0:
-                                    del gap_results[bucket]
+                            verify_errors += 1
+                        logger.error("Error verifying %s: %s", op_obj.get('rados_object'), e)
 
                     op_queue.task_done()
+
+            def verify_one(op_obj):
+                """Check one verify op and drop the gap if the object now exists."""
+                nonlocal found_count, verify_errors
+                results = self.wait_stat_ops(op_obj['stat_op'])
+
+                if 0 not in results and any(r != -errno.ENOENT for r in results):
+                    # Not confirmed missing either: leave it listed, but say so.
+                    with results_lock:
+                        verify_errors += 1
+                    logger.error("Unable to verify %s, stat results: %s", op_obj['rados_object'], results)
+
+                # If any pool returned 0, the object was found
+                if 0 in results:
+                    logger.debug("Found %s", op_obj['rados_object'])
+
+                    # Thread-safe deletion of resolved gaps
+                    with results_lock:
+                        found_count += 1
+                        bucket = op_obj['bucket_name']
+                        obj_name = op_obj['object_name']
+                        rados_obj = op_obj['rados_object']
+
+                        if bucket in gap_results and obj_name in gap_results[bucket]:
+                            if rados_obj in gap_results[bucket][obj_name]['missing_rados_objects']:
+                                gap_results[bucket][obj_name]['missing_rados_objects'].remove(rados_obj)
+                            if len(gap_results[bucket][obj_name]['missing_rados_objects']) == 0:
+                                del gap_results[bucket][obj_name]
+                            if len(gap_results[bucket]) == 0:
+                                del gap_results[bucket]
 
             processor_thread = threading.Thread(target=verify_processor, daemon=True)
             processor_thread.start()
 
-        for bucket_name in bucket_list:
-            if bucket_name in exclude_bucket_list:
-                self.skipped_bucket_count += 1
-                continue
+        try:
+            for bucket_name in bucket_list:
+                if bucket_name in exclude_bucket_list:
+                    self.skipped_bucket_count += 1
+                    continue
 
-            gap_results[bucket_name] = self.read_gap_results(bucket_name, cache=True)
+                bucket_gap_results = self.read_gap_results(bucket_name, cache=True)
+                if verify:
+                    with results_lock:
+                        gap_results[bucket_name] = bucket_gap_results
+                else:
+                    gap_results[bucket_name] = bucket_gap_results
 
+                if verify:
+                    # Iterate over copies: the processor thread removes entries as they are found
+                    for object_name, object_data in list(bucket_gap_results.items()):
+                        for rados_object in list(object_data["missing_rados_objects"]):
+                            logger.debug("Verifying %s", rados_object)
+                            op_queue.put({
+                                "stat_op": self.ceph.async_stat_datapool_object(rados_object),
+                                "bucket_name": bucket_name,
+                                "rados_object": rados_object,
+                                "object_name": object_name
+                            })
+        finally:
             if verify:
-                # Wrap dictionaries/lists in list() to freeze iterables against asynchronous background changes
-                for object_name, object_data in list(gap_results[bucket_name].items()):
-                    for rados_object in list(object_data["missing_rados_objects"]):
-                        logger.debug("Verifying %s", rados_object)
-                        op_queue.put({
-                            "stat_op": self.ceph.async_stat_datapool_object(rados_object),
-                            "bucket_name": bucket_name,
-                            "rados_object": rados_object,
-                            "object_name": object_name
-                        })
-
-        if verify:
-            op_queue.put(None)
-            processor_thread.join()
+                op_queue.put(None)
+                processor_thread.join()
 
         if self.json:
             dump_object = {"active_processes": bool(len(running_hosts) > 0), "verified": verify }
             if verify:
                 dump_object['found_count'] = found_count
+                dump_object['verify_errors'] = verify_errors
             print(json.dumps(dump_object | { "gap_results": gap_results }))
         else:
             missing_text = "STILL MISSING" if verify else "MISSING"
@@ -974,6 +1305,8 @@ class CephGapScanner:
             verified="Verified " if verify else ""
             found=f", but found {found_count} rados objects" if found_count else ""
             print(f"{verified}Missing {missing_count} rados objects{found}")
+            if verify_errors:
+                print(f"WARNING: {verify_errors} rados object(s) could not be verified and are still listed as missing.")
 
         if len(running_hosts) and not self.json:
             print("WARNING: There are active gap list processes, results may be incomplete.")
@@ -1010,7 +1343,7 @@ class CephGapScanner:
                         pct_complete = 0
                         if status.get('bucket_object_count',0)>0:
                             pct_complete = status.get('bucket_objects_processed',0)/status.get('bucket_object_count',99999999999999) * 100
-                        print(f"    PID: {pid}, {status['current_bucket']}, User Objects: {status.get('bucket_objects_processed',0)}/{status.get('bucket_object_count',0)} ({pct_complete:0.1f}%), Rados Count: {status['rados_obj_count']}, QD: {status['queue_size']}, Gap Count: {status['gap_count']}, Bucket Counter: {status['bucket_counter']}, Last Updated: {dt}")
+                        print(f"    PID: {pid}, {status['current_bucket']}, User Objects: {status.get('bucket_objects_processed',0)}/{status.get('bucket_object_count',0)} ({pct_complete:0.1f}%), Rados Count: {status['rados_obj_count']}, QD: {status['queue_size']}, Rate: {status.get('objects_per_sec', 0):.1f} obj/s, Gap Count: {status['gap_count']}, Bucket Counter: {status['bucket_counter']}, Last Updated: {dt}")
                         host_processed += status['bucket_counter']
                         total_processed += status['bucket_counter']
                     print(f"  Host processed: {host_processed}")
@@ -1026,10 +1359,13 @@ class CephGapScanner:
                         dt = datetime.fromtimestamp(data['end_time']).strftime('%Y-%m-%d %H:%M:%S')
                         hum = self.seconds_to_human(data.get('total_time_secs',0))
                         scope = f" (prefix: '{data['match']}')" if data.get('match') else ""
-                        output_line += f"Last Scan Completed: {dt} in {hum}, found {data.get('bucket_objects_with_gaps',0)} S3 / {data.get('gap_count',0)} rados gaps{scope}."
+                        rate = f" ({data['objects_per_sec']:.1f} obj/s)" if 'objects_per_sec' in data else ""
+                        output_line += f"Last Scan Completed: {dt} in {hum}{rate}, found {data.get('bucket_objects_with_gaps',0)} S3 / {data.get('gap_count',0)} rados gaps{scope}."
                     elif data.get('start_time',0):
                         dt = datetime.fromtimestamp(data['start_time']).strftime('%Y-%m-%d %H:%M:%S')
                         state = "never completed, process not running"
+                        if data.get('error'):
+                            state = f"FAILED: {data['error']}"
                         if data['hostname'] in running_hosts and str(data['pid']) in running_hosts[data['hostname']]:
                             state = f"active on host {data['hostname']} (pid: {data['pid']})"
                         output_line += f"Scan Started: {dt} ({state})"
@@ -1056,6 +1392,13 @@ class CephGapScanner:
                 logger.critical("Sync / Results object found: %s.  Exiting", obj)
                 sys.exit(1)
             logger.debug("Found primary sync / results object: %s", obj)
+
+        # Bucket state is spread across shard_count sync objects; load the real count.
+        sync_header = self.ceph.read_syncpool_object_data(self.SYNC_OBJECT_NAME)
+        if isinstance(sync_header, dict) and "shard_count" in sync_header:
+            self.shard_count = sync_header["shard_count"]
+        else:
+            logger.error("Primary sync object %s has no valid shard_count, bucket state may be incomplete.", self.SYNC_OBJECT_NAME)
 
         newest = 0
         gap_results = {}
@@ -1085,8 +1428,9 @@ class CephGapScanner:
         out.append("# TYPE rgw_gap_rados_objects_missing gauge")
         for (b, k), n in sorted(missing.items()):
             out.append(f'rgw_gap_rados_objects_missing{{bucket="{esc(b)}",kind="{k}"}} {n}')
+        out.append("# HELP rgw_gap_results_mtime_seconds Unix time of the newest recorded gap")
         out.append("# TYPE rgw_gap_results_mtime_seconds gauge")
-        out.append(f'rgw_gap_results_mtime_seconds{int(newest)}')
+        out.append(f'rgw_gap_results_mtime_seconds {int(newest)}')
 
         states = defaultdict(int)
         last_done = 0
@@ -1094,7 +1438,7 @@ class CephGapScanner:
         for bname, st in bucket_state.items():
             if st.get("end_time"):
                 last_done = max(last_done, st["end_time"])
-                states["stale" if now - st["end_time"] > 7 * 86400 else "completed"] += 1
+                states["stale" if now - st["end_time"] > self.max_age else "completed"] += 1
             else:
                 states["running_or_dead"] += 1
         out.append("# TYPE rgw_gap_scan_buckets gauge")
@@ -1111,92 +1455,162 @@ class CephGapScanner:
 
     def seconds_to_human(self, secs: float) -> str:
         """
-        Convert seconds to a human-readable time format.
+        Convert seconds to a human-readable time format: [Nd:]HH:MM:SS.mmm, or just
+        "Nd" for a whole number of days (e.g. the default max age, "7d").
+
+        The total is rounded to milliseconds once, before it is split up, so rounding
+        can never produce a "60.000" seconds field.  Negative values are shown as 0.
 
         Args:
             secs (float): Number of seconds to convert
 
         Returns:
-            str: Human-readable time string
+            str: Human-readable time string, e.g. "00:00:01.046" or "1d:01:01:01.500"
         """
-        secs = float(secs)
-        days = int(secs // 86400)
-        hours = int((secs % 86400) // 3600)
-        minutes = int((secs % 3600) // 60)
-        seconds = round(secs % 60,3)
-        parts = []
+        total_ms = max(0, int(round(float(secs) * 1000)))
+        days, rem_ms = divmod(total_ms, 86400 * 1000)
+        hours, rem_ms = divmod(rem_ms, 3600 * 1000)
+        minutes, rem_ms = divmod(rem_ms, 60 * 1000)
+        seconds, millis = divmod(rem_ms, 1000)
+
+        clock = f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
         if days:
-            parts.append(f"{days}d")
-        if hours or minutes or seconds:
-            parts.append(f"{hours:02d}")
-            parts.append(f"{minutes:02d}")
-            parts.append(f"{seconds:02.3f}")
-        return ":".join(parts)
+            return f"{days}d" if rem_ms == 0 and hours == 0 and minutes == 0 and seconds == 0 else f"{days}d:{clock}"
+        return clock
 
-    def check_aio_result(self, op_obj: Dict) -> Union[Dict, None]:
+    @staticmethod
+    def wait_stat_ops(stat_ops: List) -> List[int]:
         """
-        Check return of Async Object Stat.
+        Wait for a list of async stat operations and collect their return values.
 
-        - If found, return None
-        - If not found, but pool index is 0 (only checked first pool),
-          re-submit to all remaining pools
-        - If not found, and results entry, return None
+        Args:
+            stat_ops (List): Async stat completions
+
+        Returns:
+            List[int]: Return value of each op (0 = exists, negative errno otherwise)
+        """
+        results = []
+        for stat_op in stat_ops:
+            stat_op.wait_for_complete()
+            results.append(stat_op.get_return_value())
+        return results
+
+    def check_aio_result(self, op_obj: Dict) -> None:
+        """
+        Check return of Async Object Stat, and record a gap if the object is missing.
+
+        All follow-up checks are done here, synchronously, rather than by re-queueing
+        the op: re-queueing onto the bounded op queue from its only consumer can
+        deadlock, and can land behind the end-of-bucket sentinel and be dropped.
+
+        - If found in any pool: nothing to do.
+        - If not found in the first pool, check the remaining pools.
+        - Only -ENOENT from every pool counts as a gap.  Any other error (EIO,
+          ETIMEDOUT, EPERM, ...) is retried; if it persists, it is counted in
+          bucket_stat_errors and the bucket scan is marked failed, not clean.
 
         Args:
             op_obj (Dict): Operation object containing stat operation data
-
-        Returns:
-            Union[Dict, None]: Updated operation object, or None
         """
-        results = []
-        for stat_op in op_obj['stat_op']:
-            stat_op.wait_for_complete()
-            results.append(stat_op.get_return_value())
+        rados_object = op_obj['rados_object']
+        results = self.wait_stat_ops(op_obj['stat_op'])
+        if 0 in results:
+            return
 
-        if len(results) > 0 and results.count(0) == 0:
-            if op_obj['poolidx'] == 0 and len(self.ceph.pool_ioctl) > 1:
-                logger.info("%s not found in default pool, checking remaining pools.", op_obj['rados_object'])
-                stat_ops = self.ceph.async_stat_datapool_object(op_obj['rados_object'],1)
-                if len(stat_ops):
-                    op_obj.update({'stat_op': stat_ops, 'poolidx': 1 })
-                    return op_obj
-                else:
-                    logger.info("No remaining pool checks returned, %s not found.", op_obj['rados_object'])
-                    self.add_result_entry(bucket_name=op_obj['bucket'], object_name=op_obj['user_object'], rados_object=op_obj['rados_object'])
-                    logger.debug("[NOT FOUND] s3://%s/%s MISSING %s", op_obj['bucket'], op_obj['user_object'], op_obj['rados_object'])
+        if op_obj['poolidx'] == 0 and len(self.ceph.pool_ioctl) > 1:
+            logger.info("%s not found in default pool, checking remaining pools.", rados_object)
+            results += self.wait_stat_ops(self.ceph.async_stat_datapool_object(rados_object, 1))
+            if 0 in results:
+                return
 
-            self.add_result_entry(bucket_name=op_obj['bucket'], object_name=op_obj['user_object'], rados_object=op_obj['rados_object'])
-            logger.debug("[NOT FOUND] s3://%s/%s MISSING %s", op_obj['bucket'], op_obj['user_object'], op_obj['rados_object'])
+        attempt = 0
+        while any(r != -errno.ENOENT for r in results) and attempt < self.STAT_RETRIES:
+            attempt += 1
+            logger.warning("Stat of %s returned %s, retrying (%i/%i).", rados_object, results, attempt, self.STAT_RETRIES)
+            time.sleep(self.STAT_RETRY_DELAY * attempt)
+            results = self.wait_stat_ops(self.ceph.async_stat_datapool_object(rados_object))
+            if 0 in results:
+                return
 
-        return None
+        if all(r == -errno.ENOENT for r in results):
+            self.add_result_entry(bucket_name=op_obj['bucket'], object_name=op_obj['user_object'], rados_object=rados_object)
+            logger.debug("[NOT FOUND] s3://%s/%s MISSING %s", op_obj['bucket'], op_obj['user_object'], rados_object)
+        else:
+            self.bucket_stat_errors += 1
+            logger.error("Unable to stat s3://%s/%s rados object %s, results: %s.  Bucket scan will be marked failed.",
+                         op_obj['bucket'], op_obj['user_object'], rados_object, results)
 
-    def output_status(self, bucket_name: str = '', rados_obj_count: int = 0, delta_start: int = 0, delta_last: int = 0, qsize: int = 0):
+    def output_status(self, bucket_name: str = '', rados_obj_count: int = 0, elapsed: float = 0, qsize: int = 0,
+                      rate: Optional[float] = None, interval: float = 0) -> None:
         """
-        Output processing status information.
+        Log processing status.  Called by the heartbeat during a scan, and once at the end of each bucket.
 
         Args:
             bucket_name (str): Name of the bucket being processed
-            rados_obj_count (int): Count of RADOS objects processed
-            delta_start (int): Time elapsed since start
-            delta_last (int): Time elapsed since last status update
+            rados_obj_count (int): Count of RADOS objects submitted
+            elapsed (float): Seconds since the bucket scan started
+            qsize (int): The number of RADOS stat calls in queue
+            rate (Optional[float]): RADOS objects/s submitted over the last heartbeat interval
+            interval (float): Length of that interval in seconds
         """
-        logger.info("[Status] Submitted %s rados objects in %.3f seconds ( last 10k in %.3f seconds ) for %s. Queue size: %i",
-                    rados_obj_count, delta_start, delta_last, bucket_name, qsize)
-        self.touch_sync_state(bucket_name, rados_obj_count, qsize)
+        if rate is None:
+            logger.info("[Status] Submitted %s rados objects in %.3f seconds for %s. Queue size: %i",
+                        rados_obj_count, elapsed, bucket_name, qsize)
+        else:
+            logger.info("[Status] Submitted %s rados objects in %.3f seconds for %s. Queue size: %i, %.1f rados objects/s over the last %.1f seconds",
+                        rados_obj_count, elapsed, bucket_name, qsize, rate, interval)
+
+    def bucket_needs_scan(self, bucket_name: str, force_scan: bool = False) -> bool:
+        """
+        Decide from the bucket's sync metadata whether it should be scanned.
+
+        Args:
+            bucket_name (str): Name of the bucket
+            force_scan (bool): Whether to force scanning even if recently scanned
+
+        Returns:
+            bool: True if the bucket should be scanned
+        """
+        if force_scan:
+            logger.info("Force scan set, scanning.")
+            return True
+
+        bucket_meta = self.get_bucket_meta(bucket_name)
+        if not bucket_meta:
+            return True
+
+        dt = datetime.fromtimestamp(bucket_meta["end_time"]).strftime('%Y-%m-%d %H:%M:%S')
+        hum = self.seconds_to_human(self.max_age)
+        scanned_match = bucket_meta.get("match", "")
+
+        if time.time() - bucket_meta["end_time"] > int(self.max_age):
+            logger.info("Bucket %s end time ( %s ) is more than %s old.  Processing again.", bucket_name, dt, hum)
+            return True
+        if not self.match.startswith(scanned_match):
+            logger.info("Bucket %s last scan ( %s ) only covered prefix '%s', not '%s'.  Processing again.",
+                        bucket_name, dt, scanned_match, self.match)
+            return True
+
+        logger.info("Bucket %s end time ( %s ) is less than %s old.  Skipping.", bucket_name, dt, hum)
+        return False
 
     def process_bucket(self, bucket_name: str, force_scan = False) -> None:
         """
-        Process a single bucket for gap detection.
+        Process a single bucket for gap detection, if no other process is scanning it.
+
+        A bucket is claimed with an exclusive RADOS lock on lock.<bucket> before it is
+        scanned, so two processes cannot both claim it.  The sync state check before
+        the lock is only a cheap pre-filter; the lock is what makes the claim atomic.
 
         Args:
             bucket_name (str): Name of the bucket to process
             force_scan (bool): Whether to force scanning even if recently scanned
         """
-        bucket_meta = None
         self.bucket_object_count = 0
         self.bucket_objects_processed = 0
         self.bucket_objects_with_gaps = 0
-        last_user_object_processed = None
+        self.bucket_gap_objects = set()
+        self.bucket_stat_errors = 0
 
         if not force_scan:
             logger.info("Checking %s via sync state", bucket_name)
@@ -1205,55 +1619,64 @@ class CephGapScanner:
                 logger.info("Bucket %s is actively being scanned on %s (%i)", bucket_name, is_scanning['hostname'], int(is_scanning['pid']))
                 return None
 
-        bucket_meta = self.get_bucket_meta(bucket_name)
+        if not self.bucket_needs_scan(bucket_name, force_scan):
+            return None
 
-        if bucket_meta:
-            dt = datetime.fromtimestamp(bucket_meta["end_time"]).strftime('%Y-%m-%d %H:%M:%S')
-            hum = self.seconds_to_human(self.max_age)
-            scanned_match = bucket_meta.get("match", "")
+        if not self.acquire_bucket_lock(bucket_name):
+            logger.info("Bucket %s is locked by another process.  Skipping.", bucket_name)
+            return None
 
-            if force_scan:
-                logger.info("Force scan set, scanning.")
-            elif time.time() - bucket_meta["end_time"] > int(self.max_age):
-                logger.info("Bucket %s end time ( %s ) is more than %s old.  Processing again.", bucket_name, dt, hum)
-            elif not self.match.startswith(scanned_match):
-                logger.info("Bucket %s last scan ( %s ) only covered prefix '%s', not '%s'.  Processing again.",
-                            bucket_name, dt, scanned_match, self.match)
-            else:
-                logger.info("Bucket %s end time ( %s ) is less than %s old.  Skipping.", bucket_name, dt, hum)
+        try:
+            # Re-check under the lock: another process may have finished this bucket
+            # between our first check and our taking the lock.
+            if not self.bucket_needs_scan(bucket_name, force_scan):
                 return None
+            self.scan_bucket(bucket_name)
+        finally:
+            self.release_bucket_lock(bucket_name)
 
+        return None
+
+    def scan_bucket(self, bucket_name: str) -> None:
+        """
+        Scan a single bucket for gaps.  The caller must hold the bucket's lock.
+
+        Args:
+            bucket_name (str): Name of the bucket to scan
+        """
+        last_user_object_processed = None
         logger.info("Processing %s", bucket_name)
         self.processed_bucket_count += 1
 
         bucket_rados_obj_count = 0
-        start_time = last_status_time = round(time.time(),3)
+        start_time = round(time.time(),3)
         self.start_bucket(bucket_name,self.match)
 
-        bucket_stats = {}
         with subprocess.Popen(self.BUCKET_STATS_COMMAND + [f"--bucket={bucket_name}"], bufsize=1048576,
                               shell=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as bsl:
             bsl_data, _ = bsl.communicate()
-            if bsl.returncode == 0 and bsl_data:
-                bucket_stats = json.loads(bsl_data.decode("utf-8"))
 
+        # A failed stats call must not be mistaken for an empty bucket.
+        if bsl.returncode != 0:
+            self.fail_bucket(bucket_name, bucket_rados_obj_count, f"'bucket stats' exited with code {bsl.returncode}")
+            return None
         try:
-            if bucket_stats['usage']['rgw.main']['num_objects'] == 0:
-                logger.debug("Bucket %s has zero objects.  Skipping.", bucket_name)
-                now_time = round(time.time(),3)
-                self.output_status(bucket_name, bucket_rados_obj_count, now_time - start_time, now_time - last_status_time)
-                self.update_bucket(bucket_name, { "total_time_secs": round(now_time - start_time,3)})
-                self.end_bucket(bucket_name,bucket_rados_obj_count)
-                return None
-        except KeyError:
-            logger.debug("Bucket %s has zero objects. Skipping.", bucket_name)
+            bucket_stats = json.loads(bsl_data.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            self.fail_bucket(bucket_name, bucket_rados_obj_count, f"'bucket stats' output is not valid JSON: {e}")
+            return None
+
+        # A bucket with no objects has no 'rgw.main' usage category.
+        num_objects = bucket_stats.get('usage', {}).get('rgw.main', {}).get('num_objects', 0)
+        if num_objects == 0:
+            logger.debug("Bucket %s has zero objects.  Skipping.", bucket_name)
             now_time = round(time.time(),3)
-            self.output_status(bucket_name, bucket_rados_obj_count, now_time - start_time, now_time - last_status_time)
-            self.update_bucket(bucket_name, { "total_time_secs": round(now_time - start_time,3)})
+            self.output_status(bucket_name, bucket_rados_obj_count, now_time - start_time)
+            self.update_bucket(bucket_name, { "total_time_secs": round(now_time - start_time,3), "objects_per_sec": 0.0 })
             self.end_bucket(bucket_name,bucket_rados_obj_count)
             return None
 
-        self.bucket_object_count=bucket_stats['usage']['rgw.main']['num_objects']
+        self.bucket_object_count=num_objects
         self.update_bucket(bucket_name, { "bucket_object_count": self.bucket_object_count } )
         self.touch_sync_state(bucket_name, 0, 0)
 
@@ -1267,57 +1690,197 @@ class CephGapScanner:
                     op_queue.task_done()
                     break
 
-                res = self.check_aio_result(op_obj)
-
-                if isinstance(res, dict):
-                    # Operation required further checks on remaining pools, put it back
-                    op_queue.put(res)
+                # This thread must never put onto op_queue (it is the only consumer
+                # of a bounded queue), and must keep draining it even if a check
+                # fails, or the submitting thread blocks forever.
+                try:
+                    self.check_aio_result(op_obj)
+                except Exception as e:  # pylint: disable=broad-except
+                    self.bucket_stat_errors += 1
+                    logger.error("Error checking %s: %s", op_obj.get('rados_object'), e)
 
                 op_queue.task_done()
 
         # Start consumer thread
         processor_thread = threading.Thread(target=result_processor, daemon=True)
         processor_thread.start()
+        with self.sync_state_lock:
+            self.current_bucket_start = start_time
+            self.rate_last_time, self.rate_last_count, self.current_rate = start_time, 0, 0.0  # Rate restarts per bucket
+            self.current_op_queue = op_queue  # Lets the heartbeat report progress and the live queue size
+        malformed_lines = 0
 
-        with subprocess.Popen(self.BUCKET_RADOSLIST_COMMAND + [f"--bucket={bucket_name}"], bufsize=1048576, shell=False, \
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as brl:
-            for brl_line in io.TextIOWrapper(brl.stdout, encoding="utf-8"):
-                object_data = brl_line.strip().split(self.FIELD_SEPARATOR)
-                if self.match and not object_data[2].startswith(self.match):
-                    continue
+        try:
+            with subprocess.Popen(self.BUCKET_RADOSLIST_COMMAND + [f"--bucket={bucket_name}"], bufsize=1048576, shell=False, \
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as brl:
+                for brl_line in io.TextIOWrapper(brl.stdout, encoding="utf-8"):
+                    # Only strip the line ending: whitespace can be part of the object name.
+                    object_data = brl_line.rstrip("\r\n").split(self.FIELD_SEPARATOR)
+                    if len(object_data) < 3 or not object_data[0]:
+                        malformed_lines += 1
+                        logger.warning("Unexpected 'bucket radoslist' line for %s: %r", bucket_name, brl_line)
+                        continue
 
-                if object_data[2] != last_user_object_processed:
-                    self.bucket_objects_processed += 1
-                    last_user_object_processed=object_data[2]
+                    if self.match and not object_data[2].startswith(self.match):
+                        continue
 
-                bucket_rados_obj_count += 1
-                if bucket_rados_obj_count % self.report_every_x_object_count == 0:
-                    now_time = round(time.time(),3)
-                    self.output_status(bucket_name, bucket_rados_obj_count, now_time - start_time, now_time - last_status_time, op_queue.qsize())
-                    last_status_time = now_time
+                    if object_data[2] != last_user_object_processed:
+                        self.bucket_objects_processed += 1
+                        last_user_object_processed=object_data[2]
 
-                # Add initial op to the queue. put() will naturally block if maxsize is reached
-                op_obj = {
-                    "stat_op": self.ceph.async_stat_datapool_object(object_data[0], 0),
-                    "rados_object": object_data[0],
-                    "bucket": bucket_name,
-                    "user_object": object_data[2],
-                    "poolidx": 0
-                }
-                op_queue.put(op_obj)
+                    bucket_rados_obj_count += 1
+                    self.current_rados_obj_count = bucket_rados_obj_count  # Reported by the heartbeat
 
-        # Signal completion to thread and wait
-        op_queue.put(None)
-        processor_thread.join()
+                    # Add initial op to the queue. put() will naturally block if maxsize is reached
+                    op_obj = {
+                        "stat_op": self.ceph.async_stat_datapool_object(object_data[0], 0),
+                        "rados_object": object_data[0],
+                        "bucket": bucket_name,
+                        "user_object": object_data[2],
+                        "poolidx": 0
+                    }
+                    op_queue.put(op_obj)
+        finally:
+            # Always stop the consumer, even if submission raised, so it is not left behind.
+            op_queue.put(None)
+            processor_thread.join()
+            with self.sync_state_lock:
+                self.current_op_queue = None
+                self.current_rate = 0.0  # Not scanning: don't keep reporting the last bucket's rate
 
+        # Gaps found so far are real, so keep them even if the scan failed.
         self.write_result_object(bucket_name, final = True)
 
         now_time = round(time.time(),3)
-        self.output_status(bucket_name, bucket_rados_obj_count, now_time - start_time, now_time - last_status_time)
+        self.output_status(bucket_name, bucket_rados_obj_count, now_time - start_time)
 
-        self.update_bucket(bucket_name, { "total_time_secs": round(now_time - start_time,3)})
-        self.end_bucket(bucket_name,bucket_rados_obj_count)
+        total_time = now_time - start_time
+        # Whole-bucket average: RADOS objects submitted over the full scan time (including 'bucket stats').
+        objects_per_sec = round(bucket_rados_obj_count / total_time, 1) if total_time > 0 else 0.0
+        self.update_bucket(bucket_name, { "total_time_secs": round(total_time,3), "objects_per_sec": objects_per_sec })
+        if brl.returncode != 0:
+            self.fail_bucket(bucket_name, bucket_rados_obj_count, f"'bucket radoslist' exited with code {brl.returncode}")
+        elif malformed_lines:
+            self.fail_bucket(bucket_name, bucket_rados_obj_count, f"{malformed_lines} unparseable 'bucket radoslist' line(s)")
+        elif self.bucket_stat_errors:
+            self.fail_bucket(bucket_name, bucket_rados_obj_count, f"{self.bucket_stat_errors} rados object(s) could not be stat'd")
+        else:
+            self.end_bucket(bucket_name,bucket_rados_obj_count)
         return None
+
+    def iter_all_buckets(self) -> Iterator[str]:
+        """
+        Stream every bucket name from 'radosgw-admin bucket list' without holding the
+        whole listing in memory.
+
+        The output is parsed incrementally as a JSON array of strings, one element at a
+        time with json's own decoder, so escapes (\\", \\\\, \\uXXXX, surrogate pairs) are
+        decoded correctly and the layout/whitespace of the output does not matter.
+        Elements split across read boundaries, including multi-byte UTF-8 characters,
+        are handled.  Anything that is not a well formed array of strings (truncated
+        output, trailing comma, non-string element, trailing data), or a non-zero exit
+        code, raises BucketListError rather than silently yielding a partial list.
+
+        Yields:
+            str: Bucket names, in listing order
+
+        Raises:
+            BucketListError: If the command fails or its output is malformed
+        """
+        whitespace = " \t\n\r"
+        decoder = json.JSONDecoder()
+        with subprocess.Popen(self.BUCKET_LIST_COMMAND, bufsize=1048576, shell=False,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as bl:
+            # The text wrapper's incremental decoder keeps multi-byte characters intact across reads.
+            reader = io.TextIOWrapper(bl.stdout, encoding="utf-8", errors="strict")
+            buf = ""
+            pos = 0
+            eof = False
+            state = "start"   # start -> first -> (element -> after)* -> end
+            consumed = 0      # characters consumed before buf[0], for error messages
+
+            def fill() -> bool:
+                """Append the next chunk to buf, dropping the consumed prefix.  False at EOF."""
+                nonlocal buf, pos, eof, consumed
+                if eof:
+                    return False
+                try:
+                    chunk = reader.read(65536)
+                except UnicodeDecodeError as e:
+                    raise BucketListError(f"'bucket list' output is not valid UTF-8: {e}") from e
+                if not chunk:
+                    eof = True
+                    return False
+                consumed += pos
+                buf = buf[pos:] + chunk
+                pos = 0
+                return True
+
+            try:
+                while True:
+                    # Skip whitespace, reading more as needed.
+                    while True:
+                        while pos < len(buf) and buf[pos] in whitespace:
+                            pos += 1
+                        if pos < len(buf) or not fill():
+                            break
+
+                    if pos >= len(buf):  # EOF
+                        if state != "end":
+                            raise BucketListError("'bucket list' output ended before the closing ']' (truncated?)")
+                        break
+
+                    char = buf[pos]
+                    where = consumed + pos
+                    if state == "start":
+                        if char != "[":
+                            raise BucketListError(f"'bucket list' output is not a JSON array (found {char!r} at offset {where})")
+                        pos += 1
+                        state = "first"
+                    elif state in ("first", "element"):
+                        if char == "]" and state == "first":  # Empty array
+                            pos += 1
+                            state = "end"
+                            continue
+                        if char != '"':
+                            raise BucketListError(f"Unexpected {char!r} in 'bucket list' output at offset {where}, expected a bucket name string")
+                        # Decode one string, reading more if it is cut off at the end of the buffer.
+                        while True:
+                            try:
+                                name, end_pos = decoder.raw_decode(buf, pos)
+                                break
+                            except json.JSONDecodeError as e:
+                                # Only read more if the string is cut off at the end of the buffer
+                                # (no closing quote yet, or an escape sequence split by the read);
+                                # a genuinely invalid string (bad escape, raw control character)
+                                # fails immediately.
+                                cut_off = e.msg.startswith("Unterminated string") or e.pos >= len(buf) - 12
+                                if not cut_off or not fill():
+                                    raise BucketListError(f"Invalid or truncated bucket name in 'bucket list' output at offset {where}: {e.msg}") from e
+                        pos = end_pos
+                        state = "after"
+                        if name:
+                            yield name
+                        else:
+                            logger.warning("Skipping empty bucket name in 'bucket list' output at offset %i", where)
+                    elif state == "after":
+                        if char == ",":
+                            state = "element"
+                        elif char == "]":
+                            state = "end"
+                        else:
+                            raise BucketListError(f"Unexpected {char!r} in 'bucket list' output at offset {where}, expected ',' or ']'")
+                        pos += 1
+                    else:  # end
+                        raise BucketListError(f"Unexpected data after the end of the 'bucket list' array at offset {where}")
+            except BucketListError:
+                # If the command itself failed, its exit code is the more useful error.
+                if eof and bl.wait() != 0:
+                    raise BucketListError(f"'bucket list' exited with code {bl.returncode}") from None
+                raise
+
+        if bl.returncode != 0:
+            raise BucketListError(f"'bucket list' exited with code {bl.returncode}")
 
     def process_list(self, bucket_list: List = None, exclude_bucket_list: List = None) -> None:
         """
@@ -1335,7 +1898,9 @@ class CephGapScanner:
 
         if len(bucket_list) > 0:
             logger.info("Starting processing of %i bucket(s)", len(bucket_list))
-            self.populate_sync_objects(1, len(bucket_list))
+            with self.startup_lock():
+                self.populate_sync_objects(1, len(bucket_list))
+            self.start_heartbeat()
 
             for bucket in bucket_list:
                 if bucket not in exclude_bucket_list:
@@ -1345,59 +1910,36 @@ class CephGapScanner:
                     logger.debug("Found %s in exclude_bucket_list, skipping.", bucket)
             return None
 
-        # If we get here, we're processing -all- buckets
-        # Get a count of the buckets to determine sync object count
-        with subprocess.Popen(self.BUCKET_LIST_COMMAND, bufsize=1048576, shell=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as bl, \
-            subprocess.Popen(["jq","-cr",".[]"],stdin=bl.stdout,stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as jql, \
-            subprocess.Popen(["wc","-l"], stdin=jql.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as bc:
-
-            bl.stdout.close()
-            jql.stdout.close()
-
-            bc_out, _ = bc.communicate()
-            self.total_bucket_count = int(bc_out.decode("utf-8").strip())
-
+        # If we get here, we're processing -all- buckets.  The listing is streamed
+        # twice, rather than held in memory, so memory use does not grow with the
+        # bucket count: once to count buckets (which sizes the sync shards), then again
+        # to process them.  Buckets created or deleted between the two listings are
+        # simply picked up or skipped; the count only sizes shards and reports.
+        #
+        # Buckets are processed in listing order: concurrent instances coordinate
+        # through the per-bucket scan lock, so the list does not need to be randomized.
+        try:
+            self.total_bucket_count = sum(1 for _ in self.iter_all_buckets())
+        except BucketListError as e:
+            logger.critical("Unable to list buckets: %s.  Exiting.", e)
+            sys.exit(1)
         logger.info("Starting processing of %i bucket(s)", self.total_bucket_count)
 
         self.shard_count = int(self.total_bucket_count/400) + 1
-        self.populate_sync_objects(self.shard_count, self.total_bucket_count)
+        with self.startup_lock():
+            self.populate_sync_objects(self.shard_count, self.total_bucket_count)
+        self.start_heartbeat()
 
-        if args.norandom: # Do not randomize the bucket list, optional.
-            with subprocess.Popen(self.BUCKET_LIST_COMMAND, bufsize=1048576, shell=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as bl:
-                for bl_line in io.TextIOWrapper(bl.stdout, encoding="utf-8"):
-                    bl_line = bl_line.strip()
-                    if re.match(r'^"',bl_line):
-                        # The raw output of bucket list is a json array.  We need to only process
-                        # lines that start with double quotes, and then we need to remove the
-                        # double quotes and ending comma (if present), but NOT remove any other
-                        # characters in between.
-
-                        bucket = re.sub(r'^"','',bl_line)
-                        bucket = re.sub(r',$','',bucket)
-                        bucket = re.sub(r'"$','',bucket)
-
-                        if bucket not in exclude_bucket_list:
-                            self.process_bucket(bucket)
-                        else:
-                            self.skipped_bucket_count += 1
-                            logger.debug("Found %s in exclude_bucket_list, skipping.", bucket)
-            return None
-
-        # Randomize the bucket list, this is the default.
-        with subprocess.Popen(self.BUCKET_LIST_COMMAND, bufsize=1048576, shell=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as bl, \
-            subprocess.Popen(["jq","-cr",".[]"],stdin=bl.stdout,stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as jql, \
-            subprocess.Popen(["sort","--random-sort"],stdin=jql.stdout,stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as sortl:
-
-            bl.stdout.close()
-            jql.stdout.close()
-
-            for sortl_line in io.TextIOWrapper(sortl.stdout, encoding="utf-8"):
-                bucket = sortl_line.strip()
+        try:
+            for bucket in self.iter_all_buckets():
                 if bucket not in exclude_bucket_list:
                     self.process_bucket(bucket)
                 else:
                     self.skipped_bucket_count += 1
                     logger.debug("Found %s in exclude_bucket_list, skipping.", bucket)
+        except BucketListError as e:
+            logger.critical("Bucket listing failed part way through processing: %s.  Exiting.", e)
+            sys.exit(1)
 
         return None
 
@@ -1420,6 +1962,7 @@ if __name__ == "__main__":
     data.
     """
 
+    DEFAULT_POOLS = 'default.rgw.buckets.data default.rgw.buckets.non-ec'
     parser = argparse.ArgumentParser(description="Multi-run / Multi-host capable rgw-gap-list tool")
     parser.add_argument("-a", "--maxage",  default = 7*86400, type=int, help="Maximum age (in seconds) of last scan before rescan is forced.  Default 7 days.")
     parser.add_argument("-b", "--bucketlist",  default = '', help="Optional: Bucket(s) to operate on, default is all buckets, quoted space separated list is supported. Supercedes -l.")
@@ -1428,14 +1971,16 @@ if __name__ == "__main__":
     parser.add_argument("-c", "--conf", default = '/etc/ceph/ceph.conf', help="Ceph conf file to use, default '/etc/ceph/ceph.conf'")
     parser.add_argument("--ceph_client_name", default = 'client.admin', help="Ceph client name to use, default 'client.admin'")
     parser.add_argument("--ceph_client_keyring", default = '/etc/ceph/ceph.client.admin.keyring', help="Ceph client keyring to use, default '/etc/ceph/ceph.client.admin.keyring'")
-    parser.add_argument("-d", "--delete",  default = False, action="store_true", help="Remove all sync objects and Exit. Used to clear all syncronized bucket status data.")
+    parser.add_argument("-d", "--delete",  default = False, action="store_true", help="Remove all sync, results and leftover lock objects, then Exit. Used to clear all synchronized bucket status data and gap results.  Refused while other processes are active.")
     parser.add_argument("-g", "--gaps",  default = False, action="store_true", help="Dump the gap results from RADOS object contents.  All other options are ignore ( except -j )")
     parser.add_argument("-i", "--inflight",  default = 15000, type=int, help="Maximum number of in-flight ops to allow without a response.  Default: 15000")
     parser.add_argument("-l", "--listfile", default = '', help="Optional: Bucket list file, should be one bucket name per line.")
     parser.add_argument("-m", "--match", default = '', help="Specify a prefix match for the object names.  Only objects matching this prefix will be checked for gaps.")
-    parser.add_argument("-n", "--norandom", default = False, action="store_true", help="By default, the script randomizes the list of buckets before processing.  On large bucket count environments, this may cause significant delay before start of processing due to the way the randomizing occurs.  Set '-n' to Not Randomize the list to remove this delay.")
-    parser.add_argument("--namespace", default = 'rgw-gap-list', help="What namespace to use for sync / results objects. Default: rgw-gap-list")
-    parser.add_argument("-p", "--pool", default = 'default.rgw.buckets.data default.rgw.buckets.non-ec', help="Bucket Data Pool(s), default 'default.rgw.buckets.data default.rgw.buckets.non-ec', quoted space separated list is supported.")
+    # Deprecated no-op: buckets are no longer randomized.  Still accepted so existing
+    # command lines (e.g. OPTS in /etc/default/rgw-gap-list) keep working.
+    parser.add_argument("-n", "--norandom", default = False, action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("-N", "--namespace", default = 'rgw-gap-list', help="What namespace to use for sync / results objects. Default: rgw-gap-list")
+    parser.add_argument("-p", "--pool", default = DEFAULT_POOLS, help=f"Bucket Data Pool(s), default '{DEFAULT_POOLS}', quoted space separated list is supported.  An empty value means the default.")
     parser.add_argument("--promexport",  default = False, action="store_true", help="Prometheus Export.  All other processing and output options are ignored if this flag is specified.")
     parser.add_argument("-s", "--syncpool", default = 'default.rgw.buckets.index', help="Synchronization / Queuing pool for the script to use, default 'default.rgw.buckets.index'.")
     parser.add_argument("-r", "--report",  default = False, action="store_true", help="Generate bucket scrub metadata report.")
@@ -1462,8 +2007,8 @@ if __name__ == "__main__":
         r"^([a-zA-Z0-9][a-zA-Z0-9._-]*/)?[a-z0-9][a-z0-9.-]{1,253}[a-z0-9]$"
     )
 
-    if args.excludelist:
-        exclude_bucket_list = [ bn for bn in args.excludelist.split(" ") if BUCKET_NAME_RE.match(bn) ]
+    if args.excludelist.strip():
+        exclude_bucket_list = [ bn for bn in args.excludelist.split() if BUCKET_NAME_RE.match(bn) ]
         if len(exclude_bucket_list) == 0:
             logger.critical("The provided exclude bucket list did not contain any valid bucket names.  Please confirm proper s3 bucket names are present.")
             sys.exit(1)
@@ -1474,8 +2019,8 @@ if __name__ == "__main__":
             logger.critical("The provided exclude bucket list file did not contain any valid bucket names.  Please confirm proper s3 bucket names are present.")
             sys.exit(1)
 
-    if args.bucketlist:
-        bucket_list = [ bn for bn in args.bucketlist.split(" ") if BUCKET_NAME_RE.match(bn) ]
+    if args.bucketlist.strip():
+        bucket_list = [ bn for bn in args.bucketlist.split() if BUCKET_NAME_RE.match(bn) ]
         if len(bucket_list) == 0:
             logger.critical("The provided bucket list did not contain any valid bucket names.  Please confirm proper s3 bucket names are present.")
             sys.exit(1)
@@ -1490,7 +2035,7 @@ if __name__ == "__main__":
             ceph_conf=args.conf, 
             client_name=args.ceph_client_name, 
             client_keyring=args.ceph_client_keyring, 
-            pool_names=args.pool.split(" "), 
+            pool_names=(args.pool.strip() or DEFAULT_POOLS).split(),  # Empty value = default 
             sync_pool=args.syncpool,
             namespace=args.namespace
             ) as ceph:
@@ -1507,8 +2052,9 @@ if __name__ == "__main__":
                 elif args.report:
                     scanner.generate_report()
                 elif args.delete:
-                    scanner.delete_gap_objects()
-                    scanner.delete_sync_objects()
+                    with scanner.startup_lock():
+                        scanner.delete_gap_objects()
+                        scanner.delete_sync_objects()
                 elif args.verify:
                     scanner.generate_gap_list(bucket_list = bucket_list, exclude_bucket_list = exclude_bucket_list, verify=True)
                 else:

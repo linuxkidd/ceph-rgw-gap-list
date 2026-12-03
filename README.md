@@ -10,6 +10,32 @@ The `rgw-gap-list.py` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
+Current version: **5.5.2** (see the change log at the top of `usr/bin/rgw-gap-list.py`).
+
+## How It Works
+
+For each bucket, the tool streams `radosgw-admin bucket radoslist` and issues an asynchronous RADOS `stat` for every backing object, in each of the configured data pools. An object that is not found (`ENOENT`) in any pool is recorded as a gap. Results and per-bucket scan state are stored in RADOS (by default in the bucket index pool, namespace `rgw-gap-list`), so they can be reported on, verified and exported from any host.
+
+A bucket scan that cannot be completed reliably (a failed `radosgw-admin` call, or RADOS stat errors other than "not found" that persist after retries) is marked **FAILED** rather than clean, and is rescanned on the next run.
+
+## Multi-Process / Multi-Host Operation
+
+Any number of instances can run at the same time, on one or several hosts, as long as they use the same sync pool (`-s`) and namespace (`-N`):
+
+- Each bucket is claimed with an exclusive RADOS lock (`lock.<bucket>`) before it is scanned, so a bucket is never scanned by two processes. Locks are renewed every 10 seconds and expire after 120 seconds if their holder dies.
+- Creating, resizing and deleting the sync objects is serialized by a startup lock (`sync-init`), so instances started at the same moment do not race.
+- Every 10 seconds while scanning, each process refreshes its status and, with `-vv`, logs a status line including its scan rate (objects/s over that interval). A process that has not refreshed its status for 120 seconds is considered dead.
+- When scanning all buckets, the bucket list is streamed from `radosgw-admin bucket list` (twice: once to count, once to process), so memory use stays flat regardless of the number of buckets.
+
+All instances should run the same version: older versions do not take the locks.
+
+## Reports
+
+- `-r` shows each running process (progress, queue depth, current objects/s) and each bucket's state: completed (with scan duration and whole-bucket objects/s), FAILED (with the reason), or started but not completed.
+- `-g` lists the recorded gaps; `-x` re-checks them against RADOS and lists those still missing, warning about any that could not be checked.
+- `--promexport` prints Prometheus metrics.
+- `-j` switches `-g`, `-r` and `-x` to JSON output.
+
 ## Systemd Unit Files
 
 ### Service File: `rgw-gap-list@.service`
@@ -32,7 +58,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now rgw-gap-list@1.timer
 ```
 
-**NOTE:** The enable line can be ran multiple times, incrementing the `1` value to set up multiple processes to run on a single host.
+**NOTE:** The enable line can be ran multiple times, incrementing the `1` value to set up multiple processes to run on a single host. The processes coordinate through the cluster (see above), so each bucket is scanned only once.
 
 ### Checking Timer Status
 
@@ -62,19 +88,30 @@ OPTS="-b 'bucket1 bucket2' -vv"
 OPTS="-p 'my_pool1 my_pool2' --namespace my-namespace"
 ```
 
-The available options include:
-- `-c CONF`: Ceph conf file to use, default '/etc/ceph/ceph.conf'
-- `-b BUCKETLIST`: Bucket(s) to operate on (space-separated list)
+Values containing spaces (bucket and pool lists) can be single-quoted inside `OPTS`, as above: systemd passes a quoted value as one argument (verified with systemd 252 on RHEL 9 and systemd 262).
+
+The available options include (see `rgw-gap-list.py --help` or `man rgw-gap-list` for full details):
+- `-a MAXAGE`: Rescan buckets whose last scan is older than this many seconds (default 7 days)
+- `-b BUCKETLIST`: Bucket(s) to operate on (space-separated list). Listed buckets still honor `-a`; use `-a 1` to force a rescan
+- `-l LISTFILE`: File with list of buckets to operate on, one per line
 - `-e EXCLUDELIST`: Bucket(s) to skip (space-separated list)
-- `-f EXCLUDEFILE`: File with list of buckets to skip
-- `-i INFLIGHT`: The maximum number of asynchronous RADOS stat options to allow to be in flight
-- `-p POOL`: Bucket Data Pool(s) to use
+- `-f EXCLUDEFILE`: File with list of buckets to skip, one per line
+- `-m MATCH`: Only check objects whose names start with this prefix
+- `-c CONF`: Ceph conf file to use, default '/etc/ceph/ceph.conf'
+- `--ceph_client_name` / `--ceph_client_keyring`: Ceph client name and keyring to use
+- `-i INFLIGHT`: The maximum number of asynchronous RADOS stat operations to allow to be in flight (default 15000)
+- `-p POOL`: Bucket Data Pool(s) to check (space-separated list)
 - `-s SYNCPOOL`: Synchronization pool to use
+- `-N NAMESPACE`, `--namespace NAMESPACE`: Namespace to use for sync/results objects
 - `-v`: Verbosity level (multiple -v's for higher verbosity - up to 3 maximum)
 - `-r`: Generate bucket scrub metadata report
 - `-g`: Dump gap results from RADOS object contents
-- `-x`: Dump verified results from RADOS object contents
-- `--namespace NAMESPACE`: Namespace to use for sync/results objects
+- `-x`: Verify the stored gap results against RADOS and dump those still missing
+- `-j`: JSON output for `-g`, `-r` and `-x`
+- `--promexport`: Print Prometheus metrics
+- `-d`: Remove all sync, results and leftover lock objects (refused while other processes are active)
+
+`-n`/`--norandom` is no longer needed (buckets are processed in listing order) and is accepted but ignored, so existing configurations keep working.
 
 The default configuration sets `OPTS=""` which means all defaults are used.
 
@@ -87,8 +124,9 @@ The timer can be customized by modifying the `OnCalendar` directive in the `.tim
 
 ## Requirements
 
-- Ceph RGW environment with proper access credentials
-- Python script (`rgw-gap-list.py`) installed in `/usr/local/bin/`
+- Ceph RGW environment with proper access credentials (by default `client.admin`)
+- Python 3 with the Ceph `rados` bindings (e.g. `python3-rados`), and `radosgw-admin` in the `PATH`
+- Python script (`rgw-gap-list.py`) installed in `/usr/bin/`
 - Systemd service manager
 
 ## Notes
