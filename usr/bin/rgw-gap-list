@@ -17,6 +17,11 @@ v5.8.1: False gap fixes:
         ( '<marker>___name' ).  Once confirmed ( the delete marker flag in the
         bucket index; the OLH found under its own name ), they are no longer
         recorded as gaps, and '-x' drops those recorded by earlier versions
+      - Short head checks and repairs ( '-x --source-search', '-x --repair',
+        scan '--repair' ) use the locator too: the damaged head, the source
+        heads and the version-guarded write.  Before, such a short head was
+        reported GONE and could not be repaired, and a '_' named object could
+        not serve as a source
       - rgw-gap-verify-versioned.sh: reads the object name from the RADOS
         object ( '-g' lists versions as 'name[instance]' ), and looks up a name
         starting with '_' by its escaped index name
