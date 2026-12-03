@@ -1,4 +1,4 @@
-.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 5.6" "User Commands"
+.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 5.7" "User Commands"
 .SH NAME
 rgw-gap-list \- Ceph RGW bucket gap detection and consistency checking tool
 .SH SYNOPSIS
@@ -39,7 +39,7 @@ Ceph Client Keyring file to use. Default: librados' search path for the client n
 Remove all sync, results and leftover lock objects, then Exit. Used to clear all synchronized bucket status data and gap results. Refused while other processes are active.
 .TP
 \fB\-g, \-\-gaps\fR
-Dump the gap results from RADOS object contents. All other options are ignore ( except -j ).
+Dump the gap and short head results from RADOS object contents. All other options are ignore ( except -j ). Short heads are listed as \fIs3://<bucket>/<object> SHORT HEAD <head> <size> < <tail> <size>\fR.
 .TP
 \fB\-i INFLIGHT, \-\-inflight INFLIGHT\fR
 Maximum number of in-flight ops to allow without a response. With \-x, the number of objects being verified, each with one stat per data pool. Default: 15000.
@@ -57,7 +57,7 @@ What namespace to use for sync / results objects. Default: rgw-gap-list.
 Bucket Data Pool(s), default 'default.rgw.buckets.data default.rgw.buckets.non-ec', quoted space separated list is supported. An empty value means the default.
 .TP
 \fB\-\-promexport\fR
-Prometheus Export: gap counts per bucket and kind, bucket scan states, last completion time, and active hosts / processes.  All other processing and output options are ignored if this flag is specified.
+Prometheus Export: gap counts per bucket and kind, short heads per bucket (\fBrgw_gap_short_head_objects\fR), bucket scan states, last completion time, and active hosts / processes.  All other processing and output options are ignored if this flag is specified.
 .TP
 \fB\-s SYNCPOOL, \-\-syncpool SYNCPOOL\fR
 Synchronization / Queuing pool for the script to use, default 'default.rgw.buckets.index'.
@@ -72,7 +72,14 @@ Use JSON format for bucket scrub metadata report. Only considered with -g, -r an
 Optional: Verbosity level, multiple -v's are supported for higher verbosity, example: -vvv.
 .TP
 \fB\-x, \-\-verify\fR
-Used to verify the results from a prior run. Objects that now exist are dropped from the output; objects that could not be checked (RADOS errors other than "not found") stay listed and are counted in a warning (\fBverify_errors\fR in JSON output).
+Used to verify the results from a prior run. Objects that now exist are dropped from the output; objects that could not be checked (RADOS errors other than "not found") stay listed and are counted in a warning (\fBverify_errors\fR in JSON output). Short heads are stat'd again: those now complete or gone are dropped (\fBshort_heads_fixed\fR in JSON output).
+.SH SHORT HEADS
+With \fBrgw_max_chunk_size\fR larger than \fBrgw_get_obj_max_req_size\fR, an S3 CopyObject (or rename) of a single-part object copies only the first \fBrgw_get_obj_max_req_size\fR bytes of the head RADOS object, while the tail RADOS objects are shared with the source and keep their full size. During the scan, a single-part object whose head is smaller than its largest tail is recorded as a short head (assuming \fBrgw_obj_stripe_size\fR equals \fBrgw_max_chunk_size\fR). The check uses the sizes from the scan's own stats. This bug is present only in some Ceph versions: check the RGW version the cluster runs, and has run in the past, against the Ceph release notes and tracker; on unaffected versions the check simply finds no short heads, unless the same damage came from another cause. Objects with a missing or failed stat are counted as unchecked (\fB\-r\fR). Each version in a versioned bucket is checked on its own, and is reported as \fI<object>[<version id>]\fR.
+.PP
+Confirm them against the RGW manifest, and find an intact source to restore from, with \fBrgw\-short\-head\-verify\fR:
+.nf
+  rgw-gap-list -g -j | rgw-short-head-verify
+.fi
 .SH MULTI-PROCESS OPERATION
 Any number of instances may run at once, on one or several hosts, as long as they use the same sync pool and namespace. Coordination happens through objects in the sync namespace:
 .IP \(bu 2
