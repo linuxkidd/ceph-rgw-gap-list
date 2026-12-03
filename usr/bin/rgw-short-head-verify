@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """
 By: Michael J. Kidd (linuxkidd)
-Version: 1.0
+Version: 1.1
 
 Confirms the "short head" objects reported by rgw-gap-list against each
 object's RGW manifest, and looks for an intact copy of the lost data.
@@ -33,6 +33,34 @@ For each one, this script:
 Usage:
   rgw-gap-list -g -j | rgw-short-head-verify
   rgw-gap-list -x -j | rgw-short-head-verify -j > confirmed.json
+  rgw-gap-list -g -j | rgw-short-head-verify --repair --verify-md5
+
+Repair ( RADOS level, no S3 access needed ):
+The head of a copy holds the same stored bytes as its source's head, so a short
+head is repaired by writing the first expected_head_size bytes of an intact
+source's head over its data.  Its xattrs ( manifest, ETag, ACL, metadata ) are
+kept, and the tails, their refcounts and the bucket index are not touched.
+
+Each confirmed short head with an INTACT source is checked, and reported as:
+  READY           repairable: shows what would be written ( a dry run, unless
+                  --repair is given )
+  NOT REPAIRABLE  and why: no intact source with the same data ( ETag, size,
+                  manifest layout ), the manifest itself records the short head
+                  size ( a RADOS write can't fix that: re-copy it through RGW ),
+                  or an encrypted object
+With --repair, READY objects are written, then:
+  REPAIRED        written and read back
+  FAILED          and why; e.g. the object changed since it was checked: the
+                  write is guarded by the head's RADOS object version, so an
+                  object RGW rewrites meanwhile is never overwritten
+--verify-md5 also reads each whole object ( head and tails ) from RADOS and
+checks its MD5 against the ETag: the source before writing, and the repaired
+object after.  It applies to single-part objects without compression or
+encryption ( the ETag is then the MD5 of the data ), and reads all their data.
+
+Fix the configuration first: on an affected Ceph version, new copies are
+still truncated.  In a multisite configuration, a RADOS write is not logged for
+sync: check each zone on its own.
 
 Results, one line per short head:
   CONFIRMED      the head is smaller than the manifest says it should be
@@ -56,6 +84,7 @@ Requires: radosgw-admin, python3-rados.
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import struct
@@ -150,6 +179,7 @@ class Verifier:
             raise RuntimeError("None of the data pools exist.")
         self.search_source = search_source
         self.markers: Dict[str, Optional[str]] = {}
+        self.layouts: Dict[Tuple[str, str], Dict] = {}   # ( bucket, head object ) -> data layout, for repairs
 
     @staticmethod
     def radosgw_admin(args: List[str]) -> Tuple[Optional[Dict], str]:
@@ -162,6 +192,16 @@ class Verifier:
             return json.loads(proc.stdout.decode("utf-8")), ""
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             return None, f"radosgw-admin {' '.join(args)} output is not valid JSON: {e}"
+
+    def locate(self, rados_object: str) -> Optional[rados.Ioctx]:
+        """The data pool ioctx holding an object, or None."""
+        for ioctx in self.ioctxs:
+            try:
+                ioctx.stat(rados_object)
+                return ioctx
+            except rados.ObjectNotFound:
+                continue
+        return None
 
     def stat(self, rados_object: str) -> Tuple[str, int]:
         """( "found", size ), ( "missing", 0 ) or ( "error", 0 ), trying each data pool."""
@@ -237,6 +277,7 @@ class Verifier:
             return rec
         if stat.get("tag"):
             rec["tag"] = stat["tag"]
+        self.layouts[(bucket, head)] = data_layout(stat)
 
         manifest = stat.get("manifest", {})
         obj_size = int(manifest.get("obj_size", stat.get("size", 0)))
@@ -337,7 +378,8 @@ class Verifier:
                         continue   # The short head object itself
                     state, size = self.stat(holder_head)
                     name, instance = name_and_version(holder_head, holder_name, marker)
-                    entry = {"object": f"s3://{tail_bucket}/{name}", "head_object": holder_head, "head_size": size}
+                    entry = {"object": f"s3://{tail_bucket}/{name}", "bucket": tail_bucket, "key": name,
+                             "head_object": holder_head, "head_size": size}
                     if instance:
                         entry["version"] = instance
                     if state == "found" and size >= rec["expected_head_size"]:
@@ -350,6 +392,159 @@ class Verifier:
                     rec["source"] = {"status": "DAMAGED", "short_copies": damaged}
                 else:
                     rec["source"] = {"status": "NOT FOUND"}
+
+
+    def plan_repairs(self, records: List[Dict]) -> None:
+        """
+        For each CONFIRMED short head with an INTACT source, decide whether it can be
+        repaired at the RADOS level, and from which source.  Sets rec["repair"].
+        """
+        for rec in records:
+            if rec["status"] != "CONFIRMED" or rec.get("source", {}).get("status") != "INTACT":
+                continue
+            layout = self.layouts.get((rec["bucket"], rec["head_object"]))
+            expected = rec["expected_head_size"]
+            repair = {"status": "NOT REPAIRABLE", "dest_head": rec["head_object"], "bytes": expected}
+            rec["repair"] = repair
+            if layout is None:
+                repair["detail"] = "no manifest"
+                continue
+            if layout["encrypted"]:
+                repair["detail"] = "encrypted object"
+                continue
+            if layout["head_size"] < expected:
+                repair["detail"] = (f"the manifest records a {layout['head_size']} byte head: "
+                                    "a RADOS write can't fix that, re-copy the object through RGW")
+                continue
+            reasons = []
+            for src in rec["source"]["objects"]:
+                if src["head_size"] < expected:
+                    reasons.append(f"{src['object']}: head {src['head_size']} bytes")
+                    continue
+                args = ["object", "stat", f"--bucket={src['bucket']}", f"--object={src['key']}"]
+                if src.get("version"):
+                    args.append(f"--object-version={src['version']}")
+                stat, err = self.radosgw_admin(args)
+                if stat is None:
+                    reasons.append(f"{src['object']}: {err}")
+                    continue
+                differs = [k for k in LAYOUT_KEYS if data_layout(stat)[k] != layout[k]]
+                if differs:
+                    reasons.append(f"{src['object']}: different {', '.join(differs)}")
+                    continue
+                repair.update({"status": "READY", "source": src["object"], "source_head": src["head_object"],
+                               "md5_checkable": layout["md5_checkable"]})
+                if src.get("version"):
+                    repair["source_version"] = src["version"]
+                repair.pop("detail", None)
+                break
+            else:
+                repair["detail"] = "no intact source with the same data: " + "; ".join(reasons)
+
+    def object_md5(self, head_data: bytes, layout: Dict) -> Optional[str]:
+        """
+        MD5 of a single-part object's data, read from RADOS: head_data, then each
+        tail stripe ( '<tail marker>__shadow[:<tail instance>]_<prefix><n>' ).
+        None if a tail can't be read or is shorter than the manifest says.
+        """
+        md5 = hashlib.md5(head_data)
+        rule = layout["rules"][0]
+        stripe = int(rule.get("stripe_max_size", 0))
+        offset, n = int(rule.get("start_ofs", layout["max_head_size"])), 1
+        if stripe <= 0 or len(head_data) != offset:
+            return None
+        ns = "shadow" + (f":{layout['tail_instance']}" if layout["tail_instance"] else "")
+        while offset < layout["obj_size"]:
+            tail = f"{layout['tail_marker']}__{ns}_{layout['prefix']}{n}"
+            length = min(stripe, layout["obj_size"] - offset)
+            ioctx = self.locate(tail)
+            if ioctx is None:
+                logger.error("Tail %s not found", tail)
+                return None
+            data = ioctx.read(tail, length, 0)
+            if len(data) != length:
+                logger.error("Tail %s holds %i bytes, %i expected", tail, len(data), length)
+                return None
+            md5.update(data)
+            offset += length
+            n += 1
+        return md5.hexdigest()
+
+    def repair(self, rec: Dict, verify_md5: bool) -> None:
+        """Write a READY repair, guarded by the head's RADOS object version, and check it."""
+        repair = rec["repair"]
+        layout = self.layouts[(rec["bucket"], rec["head_object"])]
+        expected = repair["bytes"]
+        dest, source = repair["dest_head"], repair["source_head"]
+        repair["status"] = "FAILED"
+        src_io, dst_io = self.locate(source), self.locate(dest)
+        if src_io is None or dst_io is None:
+            repair["detail"] = f"{'source' if src_io is None else 'damaged'} head no longer exists"
+            return
+        data = src_io.read(source, expected, 0)
+        if len(data) != expected:
+            repair["detail"] = f"source head now holds {len(data)} bytes"
+            return
+        if verify_md5:
+            if not layout["md5_checkable"]:
+                repair["md5"] = "not applicable"
+            elif self.object_md5(data, layout) != layout["etag"]:
+                repair["detail"] = "the source's data does not match its ETag ( MD5 ): not written"
+                return
+            else:
+                repair["md5"] = "source verified"
+
+        # Read the damaged head ( for its version ) and check it is still the one checked.
+        current = dst_io.read(dest, expected + 1, 0)
+        version = dst_io.get_last_version()
+        if len(current) != rec["head_size"]:
+            repair["detail"] = f"damaged head now holds {len(current)} bytes ( {rec['head_size']} when checked ): not written"
+            return
+        if current != data[:len(current)]:
+            repair["detail"] = "damaged head's data differs from the source's: not written"
+            return
+        with rados.WriteOpCtx() as op:
+            op.assert_version(version)
+            op.write_full(data)
+            try:
+                dst_io.operate_write_op(op, dest)
+            except rados.Error as e:
+                repair["detail"] = f"object changed since it was checked, not written ( {e} )"
+                return
+        written = dst_io.read(dest, expected + 1, 0)
+        if written != data:
+            repair["detail"] = f"read back {len(written)} bytes that do not match what was written"
+            return
+        if verify_md5 and layout["md5_checkable"]:
+            if self.object_md5(written, layout) != layout["etag"]:
+                repair["detail"] = "written, but the object's data does not match its ETag ( MD5 )"
+                return
+            repair["md5"] = "verified"
+        repair["status"] = "REPAIRED"
+
+
+LAYOUT_KEYS = ("obj_size", "max_head_size", "prefix", "rules", "tail_instance", "tail_marker", "etag", "compressed", "encrypted")
+
+
+def data_layout(stat: Dict) -> Dict:
+    """What 'object stat' says about where an object's data is: equal layouts share data."""
+    manifest = stat.get("manifest", {})
+    attrs = stat.get("attrs", {})
+    etag = str(stat.get("etag", "")).strip('"')
+    layout = {"obj_size": int(manifest.get("obj_size", stat.get("size", 0))),
+              "head_size": int(manifest.get("head_size", 0)),
+              "max_head_size": int(manifest.get("max_head_size", 0)),
+              "prefix": manifest.get("prefix", ""),
+              "rules": [rule.get("val", {}) for rule in manifest.get("rules", [])],
+              "tail_instance": manifest.get("tail_instance", ""),
+              "tail_marker": manifest.get("tail_placement", {}).get("bucket", {}).get("marker", ""),
+              "etag": etag,
+              "compressed": "user.rgw.compression" in attrs,
+              "encrypted": any(k.startswith("user.rgw.crypt") for k in attrs)}
+    layout["md5_checkable"] = (len(etag) == 32 and all(c in "0123456789abcdef" for c in etag)
+                               and not layout["compressed"] and not layout["encrypted"]
+                               and len(layout["rules"]) == 1 and not layout["rules"][0].get("start_part_num", 0))
+    return layout
 
 
 def format_text(rec: Dict) -> str:
@@ -373,6 +568,19 @@ def format_text(rec: Dict) -> str:
             line += f" (+{len(source['short_copies'])} short cop{'y' if len(source['short_copies']) == 1 else 'ies'})"
         if source.get("detail"):
             line += f" ({source['detail']})"
+    repair = rec.get("repair")
+    if repair:
+        line += f"; repair: {repair['status']}"
+        if repair["status"] == "READY":
+            line += f", would write {repair['bytes']} bytes from {repair['source']}" + \
+                    (f" (version {repair['source_version']})" if repair.get("source_version") else "") + \
+                    f" head {repair['source_head']} to {repair['dest_head']}"
+        elif repair["status"] == "REPAIRED":
+            line += f", {repair['bytes']} bytes from {repair['source']}"
+        if repair.get("md5"):
+            line += f" (MD5 {repair['md5']})"
+        if repair.get("detail"):
+            line += f" ({repair['detail']})"
     return line
 
 
@@ -387,6 +595,12 @@ def main() -> None:
     parser.add_argument("-p", "--pool", default=DEFAULT_POOLS, help=f"Bucket data pool(s), default '{DEFAULT_POOLS}'")
     parser.add_argument("--no-source", default=False, action="store_true",
                         help="Don't search for the source of confirmed short heads ( one 'bucket radoslist' per tail bucket )")
+    parser.add_argument("--repair", default=False, action="store_true",
+                        help="Repair READY short heads at the RADOS level: write the first expected_head_size bytes of an "
+                             "intact source's head over the damaged head's data.  Without it, repairs are only planned ( dry run )")
+    parser.add_argument("--verify-md5", default=False, action="store_true",
+                        help="With --repair, read whole objects from RADOS and check their MD5 against the ETag: the source "
+                             "before writing, the repaired object after ( single-part, uncompressed, unencrypted objects )")
     parser.add_argument("-j", "--json", default=False, action="store_true", help="JSON output")
     parser.add_argument("-v", "--verbosity", default=0, action="count", help="Verbosity, -v or -vv")
     args = parser.parse_args()
@@ -411,18 +625,32 @@ def main() -> None:
         verifier = Verifier(cluster, (args.pool.strip() or DEFAULT_POOLS).split(), not args.no_source)
         records = [verifier.confirm(bucket, name, short_head) for bucket, name, short_head in short_heads]
         verifier.find_sources(records)
+        verifier.plan_repairs(records)
+        if args.repair:
+            for rec in records:
+                if rec.get("repair", {}).get("status") == "READY":
+                    verifier.repair(rec, args.verify_md5)
     finally:
         cluster.shutdown()
 
     counts: Dict[str, int] = {}
     for rec in records:
         counts[rec["status"]] = counts.get(rec["status"], 0) + 1
+    repairs: Dict[str, int] = {}
+    for rec in records:
+        if "repair" in rec:
+            repairs[rec["repair"]["status"]] = repairs.get(rec["repair"]["status"], 0) + 1
     if args.json:
-        print(json.dumps({"counts": counts, "results": records}))
+        print(json.dumps({"counts": counts, "repairs": repairs, "results": records}))
     else:
         for rec in records:
             print(format_text(rec))
         print(f"Short heads checked: {len(records)}" + "".join(f", {k}: {v}" for k, v in sorted(counts.items())))
+        if repairs:
+            print("Repairs: " + ", ".join(f"{k}: {v}" for k, v in sorted(repairs.items())) +
+                  ( "" if args.repair or "READY" not in repairs else "  ( dry run: add --repair to write )"))
+    if args.verify_md5 and not args.repair:
+        print("rgw-short-head-verify: --verify-md5 is only used with --repair", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -57,9 +57,28 @@ rgw-gap-list -x -j | rgw-short-head-verify -j > short-heads.json
 
 - It reads the object's manifest (`radosgw-admin object stat`): a head smaller than `min(obj_size, max_head_size)` is **CONFIRMED**. It also reports **NOT CONFIRMED** (head complete), **GONE** (object deleted), **SKIPPED** (multipart, or no data in tails) and **ERROR**.
 - It decodes the tail's `refcount` xattr: the tags of every object still sharing the tails. `(original)` is the implicit reference of the object that first wrote them.
-- It lists the bucket that owns the tails once (`bucket radoslist`) for other objects sharing them, and stats their heads. **INTACT** names an object with a complete head (copy it again, once the configuration is fixed, to restore the data). **DAMAGED** means only other short copies share the tails. **NOT FOUND** means the source is gone, as after a rename. `--no-source` skips this search.
+- It lists the bucket that owns the tails once (`bucket radoslist`) for other objects sharing them, and stats their heads. **INTACT** names an object with a complete head, from which the data can be restored. **DAMAGED** means only other short copies share the tails. **NOT FOUND** means the source is gone, as after a rename. `--no-source` skips this search.
 
 On an affected version, set `rgw_get_obj_max_req_size` to at least `rgw_max_chunk_size` to stop new damage.
+
+### Repairing short heads (RADOS level)
+
+A copy's head holds the same stored bytes as its source's head, so `rgw-short-head-verify` can repair a short head without S3 access: it writes the first `expected_head_size` bytes of an INTACT source's head over the damaged head's data. The head's xattrs (manifest, ETag, ACL, metadata) are kept, and the tails, their refcounts and the bucket index are not touched.
+
+```bash
+rgw-gap-list -g -j | rgw-short-head-verify                            # dry run: shows each planned repair
+rgw-gap-list -g -j | rgw-short-head-verify --repair --verify-md5      # writes them
+rgw-gap-list -x                                                       # repaired objects are dropped
+```
+
+- Every confirmed short head with an INTACT source is planned as **READY** (showing the source and the exact write) or **NOT REPAIRABLE**, with the reason:
+  - no intact source with the same data (ETag, size and manifest layout);
+  - the manifest itself records the short head size, which a RADOS write can't fix, so the object must be re-copied through RGW;
+  - an encrypted object.
+- Nothing is written without `--repair`. Before writing, the damaged head is read again and must be unchanged: same size, and its data a prefix of the source's.
+- The write is guarded by the head's RADOS object version, so an object RGW rewrites in the meantime is never overwritten (**FAILED**, not written). The head is read back after the write (**REPAIRED**).
+- `--verify-md5` reads each whole object (head and tails) from RADOS and checks its MD5 against the ETag: the source before writing, and the repaired object after. This applies to single-part objects without compression or encryption, and reads all their data.
+- Fix the configuration first. In a multisite configuration a RADOS write is not logged for sync, so check each zone on its own.
 
 ## Systemd Unit Files
 
