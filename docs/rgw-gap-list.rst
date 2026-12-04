@@ -38,7 +38,9 @@ Options
 
 .. option:: -a MAXAGE, --maxage MAXAGE
 
-   Maximum age (in seconds) of last scan before rescan occurs. Default 7 days.
+   Maximum age (in seconds) of a bucket's last gap scan, and with
+   --check-repeat of its last repeated data check, before it is made again
+   ( see `When buckets are checked`_ ).  Default 7 days.
 
 .. option:: -b BUCKETLIST, --bucketlist BUCKETLIST
 
@@ -273,6 +275,28 @@ When a bucket's scan ends, its repeated data is handed to a separate thread,
 which checks and repairs it while the scan moves on; the process waits for it
 at the end.  A process stopped by a signal leaves the queued buckets
 unchecked: run ``-x --repair`` for them.
+
+When buckets are checked
+========================
+
+The gap scan and the repeated data check are scheduled on their own.  A
+bucket's sync state records when its last gap scan completed ( ``end_time`` )
+and when it was last checked for repeated data ( ``repeat_scan_time``, 0 if
+never ).  Each check is due when it never completed, completed more than -a
+ago, or covered a narrower -m prefix; a repeated data check is also due when
+it used another period.  A run makes only the checks that are due: without
+--check-repeat, the gap scan; with it, the gap scan and the repeated data
+check, each only if due.
+
+A check made alone keeps the other check's stored results: a repeated data
+check keeps the stored gaps, and a gap scan keeps the stored repeated data and
+its checks.  A failed repeated data check is recorded ( -r shows it ) and is
+due again on the next run.  Sync state written by earlier versions is upgraded
+in place without a scan: a bucket last scanned with --check-repeat counts as
+checked when that scan ended, any other as never checked.
+
+Each scan run ends with a summary of the buckets it scanned ( by the checks
+made ) and skipped ( recently scanned, or being scanned by another process ).
 
 Multi-process operation
 =======================

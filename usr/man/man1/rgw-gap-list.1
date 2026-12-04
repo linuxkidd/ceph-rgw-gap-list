@@ -1,4 +1,4 @@
-.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 6.0" "User Commands"
+.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 6.1" "User Commands"
 .SH NAME
 rgw-gap-list \- Ceph RGW bucket gap detection and consistency checking tool
 .SH SYNOPSIS
@@ -16,7 +16,7 @@ The head of an object whose name starts with \fB_\fR is stat'd with its RADOS lo
 Show help message and exit.
 .TP
 \fB\-a MAXAGE, \-\-maxage MAXAGE\fR
-Maximum age (in seconds) of last scan before rescan is forced. Default 7 days.
+Maximum age (in seconds) of a bucket's last gap scan, and with \fB\-\-check\-repeat\fR of its last repeated data check, before it is made again (see WHEN BUCKETS ARE CHECKED). Default 7 days.
 .TP
 \fB\-b BUCKETLIST, \-\-bucketlist BUCKETLIST\fR
 Optional: Bucket(s) to operate on, default is all buckets, quoted space separated list is supported. Supercedes -l.
@@ -119,6 +119,12 @@ A scan can repair what it finds, without review:
 .fi
 .PP
 When a bucket's scan ends, its repeated data is handed to a separate thread, which checks and repairs it while the scan moves on; the process waits for it at the end. A process stopped by a signal leaves the queued buckets unchecked: run \fB\-x \-\-repair\fR for them.
+.SH WHEN BUCKETS ARE CHECKED
+The gap scan and the repeated data check are scheduled on their own. A bucket's sync state records when its last gap scan completed (\fIend_time\fR) and when it was last checked for repeated data (\fIrepeat_scan_time\fR, 0 if never). Each check is due when it never completed, completed more than \fB\-a\fR ago, or covered a narrower \fB\-m\fR prefix; a repeated data check is also due when it used another period. A run makes only the checks that are due: without \fB\-\-check\-repeat\fR, the gap scan; with it, the gap scan and the repeated data check, each only if due.
+.PP
+A check made alone keeps the other check's stored results: a repeated data check keeps the stored gaps, and a gap scan keeps the stored repeated data and its checks. A failed repeated data check is recorded (\fB\-r\fR shows it) and is due again on the next run. Sync state written by earlier versions is upgraded in place without a scan: a bucket last scanned with \fB\-\-check\-repeat\fR counts as checked when that scan ended, any other as never checked.
+.PP
+Each scan run ends with a summary of the buckets it scanned (by the checks made) and skipped (recently scanned, or being scanned by another process).
 .SH MULTI-PROCESS OPERATION
 Any number of instances may run at once, on one or several hosts, as long as they use the same sync pool and namespace. Coordination happens through objects in the sync namespace:
 .IP \(bu 2

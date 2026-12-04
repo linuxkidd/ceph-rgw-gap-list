@@ -2,10 +2,24 @@
 
 """
 By: Michael J. Kidd (linuxkidd)
-Last Revision: 2026-12-03
-Version: 6.0
+Last Revision: 2026-12-04
+Version: 6.1
 
 ## Major version change log
+v6.1: The gap scan and the repeated data check are scheduled on their own
+        ( issue #20: '--check-repeat' skipped buckets gap scanned within the
+        maximum age, so it checked nothing ).  A bucket's sync state records
+        when it was last checked for repeated data ( repeat_scan_time ), and
+        each check is due when it never completed, is older than '-a', covered
+        a narrower '-m' prefix, or ( repeated data ) used another period.  A
+        run makes only the checks due: a repeated data check alone keeps the
+        stored gaps, and a gap scan alone keeps the stored repeated data and
+        its checks ( which a plain rescan used to remove )
+      - Sync state from earlier versions is upgraded in place, without a scan:
+        a bucket last scanned with '--check-repeat' counts as checked then
+      - Each scan run ends with the buckets scanned ( by checks made ) and
+        skipped ( recently scanned, or being scanned elsewhere ); '-r' shows
+        when each bucket was last checked for repeated data, and a failed check
 v6.0: Repeated data ( issue #16 ) replaces the data check of 5.7 / 5.8,
         which was based on a misreading of the CopyObject bug.  The damaged
         copy keeps the source's size and ETag, but from
@@ -831,6 +845,9 @@ class CephGapScanner:
     CHECKS_OBJECT_PREFIX = "repeat-checks."   # Repeated data checks / repairs: omap of repeat-checks.<bucket>, keyed by object
     LEGACY_CHECKS_OBJECT_PREFIX = "checks."   # Checks stored by 5.7 / 5.8: ignored, removed with the results
     LOCK_NAME = "rgw-gap-list-scan"
+    # Bucket sync state format.  2: the gap scan ( end_time ) and the repeated data
+    # check ( repeat_scan_time, 0 = never ) are scheduled on their own.
+    META_VERSION = 2
     STARTUP_LOCK_OBJECT = "sync-init"  # Serializes sync object setup / reset / deletion
     STARTUP_LOCK_SECONDS = 120         # Expiry if the holder dies; renewed during long setups
     STARTUP_LOCK_RENEW_EVERY = 30      # Seconds between renewals while holding it
@@ -850,6 +867,9 @@ class CephGapScanner:
         self.repeat_checker: Optional["RepeatChecker"] = None   # Set by --check-repeat
         self.bucket_stat_errors = 0
         self.suspect_gaps: List[Tuple[str, str]] = []   # See check_aio_result
+        self.do_gaps = True               # This bucket's scan records gaps ( see bucket_scan_plan )
+        self.do_repeat = True             # ... and, with --check-repeat, checks for repeated data
+        self.run_counts: Dict[str, int] = defaultdict(int)   # What became of each bucket, for the run summary
         self.ceph = localceph
         self.gap_header_data = None
         self.json = False
@@ -1230,13 +1250,15 @@ class CephGapScanner:
 
         logger.critical("Finished deleting sync objects.")
 
-    def delete_gap_objects(self, bucket_list: list = None) -> None:
+    def delete_gap_objects(self, bucket_list: list = None, keep_checks: bool = False) -> None:
         """
         Delete gap result objects for specified buckets.
 
         Args:
             bucket_list (list, optional): List of bucket names to delete results for.
                                           If None or empty, deletes all gap results.
+            keep_checks (bool): Keep the buckets' repeated data checks ( their
+                                repeated data is carried over, see start_bucket )
         """
         remove_all = False
         if not isinstance(bucket_list, List):
@@ -1276,7 +1298,7 @@ class CephGapScanner:
                     elif idx > known:
                         break
                 # The repeated data checks ( and 5.7 / 5.8 checks ) belong to these results
-                for prefix in (self.CHECKS_OBJECT_PREFIX, self.LEGACY_CHECKS_OBJECT_PREFIX):
+                for prefix in () if keep_checks else (self.CHECKS_OBJECT_PREFIX, self.LEGACY_CHECKS_OBJECT_PREFIX):
                     checks_object = f"{prefix}{bucket_name}"
                     if self.ceph.stat_syncpool_object(checks_object):
                         logger.info("Deleting checks object: %s", checks_object)
@@ -1299,11 +1321,14 @@ class CephGapScanner:
             object_name (str): Name of the S3 object with gaps
             rados_object (str): Name of the missing RADOS object
         """
+        if not self.do_gaps:
+            return   # Only checking for repeated data: the stored gaps are kept ( see start_bucket )
         with self.results_lock:
             self._add_result_entry(bucket_name, object_name, rados_object)
 
-    def _add_result_entry(self, bucket_name: str, object_name: str, rados_object: str) -> None:
-        """add_result_entry, with results_lock held."""
+    def _add_result_entry(self, bucket_name: str, object_name: str, rados_object: str,
+                          epoch: Optional[float] = None) -> None:
+        """add_result_entry, with results_lock held.  epoch: when it was found ( carried over results )."""
         logger.debug("Adding gap for s3://%s/%s :: %s", bucket_name, object_name, rados_object)
         if object_name not in self.bucket_gap_objects:
             # Tracked per bucket (not per results object), so an S3 object whose gaps
@@ -1315,7 +1340,7 @@ class CephGapScanner:
         # once they grew toward 4mb, slowing scans of buckets with many gaps.
         # ( json.dumps output is ASCII, so its length is its size in bytes. )
         if object_name not in self.results:
-            epoch = round(time.time(), 3)
+            epoch = round(time.time(), 3) if epoch is None else epoch
             self.results_size += (2 if self.results else 0) + len(json.dumps(object_name)) + 2 \
                 + len(json.dumps({"epoch": epoch, "missing_rados_objects": []}))
             self.results[object_name]={ "epoch": epoch, "missing_rados_objects": [ ] }
@@ -1339,24 +1364,29 @@ class CephGapScanner:
             repeated (Dict): rados_object, size, period, etag, md5, and tails if any
         """
         with self.results_lock:
-            logger.debug("Adding repeated data for s3://%s/%s :: %s", bucket_name, object_name, repeated)
-            if object_name not in self.results:
-                epoch = round(time.time(), 3)
-                self.results_size += (2 if self.results else 0) + len(json.dumps(object_name)) + 2 \
-                    + len(json.dumps({"epoch": epoch, "missing_rados_objects": []}))
-                self.results[object_name] = { "epoch": epoch, "missing_rados_objects": [ ] }
-            entry = self.results[object_name]
-            if "repeated_data" in entry:   # Not expected ( one per S3 object ), but keep the size exact
-                self.results_size -= 2 + len(json.dumps("repeated_data")) + 2 + len(json.dumps(entry["repeated_data"]))
-            # The entry's dict is never empty, so the new key adds ', "repeated_data": {...}'
-            self.results_size += 2 + len(json.dumps("repeated_data")) + 2 + len(json.dumps(repeated))
-            entry["repeated_data"] = repeated
-            self.bucket_repeat_count += 1
-            if self.repair_queue is not None:
-                self.repair_pending.append((bucket_name, object_name, repeated))
+            self._add_repeat_entry(bucket_name, object_name, repeated)
 
-            if self.results_size >= 1<<22: # 4mb
-                self.write_result_object(bucket_name, False)
+    def _add_repeat_entry(self, bucket_name: str, object_name: str, repeated: Dict, epoch: Optional[float] = None,
+                          new: bool = True) -> None:
+        """add_repeat_entry, with results_lock held.  new=False: carried over ( not queued for repair again )."""
+        logger.debug("Adding repeated data for s3://%s/%s :: %s", bucket_name, object_name, repeated)
+        if object_name not in self.results:
+            epoch = round(time.time(), 3) if epoch is None else epoch
+            self.results_size += (2 if self.results else 0) + len(json.dumps(object_name)) + 2 \
+                + len(json.dumps({"epoch": epoch, "missing_rados_objects": []}))
+            self.results[object_name] = { "epoch": epoch, "missing_rados_objects": [ ] }
+        entry = self.results[object_name]
+        if "repeated_data" in entry:   # Not expected ( one per S3 object ), but keep the size exact
+            self.results_size -= 2 + len(json.dumps("repeated_data")) + 2 + len(json.dumps(entry["repeated_data"]))
+        # The entry's dict is never empty, so the new key adds ', "repeated_data": {...}'
+        self.results_size += 2 + len(json.dumps("repeated_data")) + 2 + len(json.dumps(repeated))
+        entry["repeated_data"] = repeated
+        self.bucket_repeat_count += 1
+        if self.repair_queue is not None and new:
+            self.repair_pending.append((bucket_name, object_name, repeated))
+
+        if self.results_size >= 1<<22: # 4mb
+            self.write_result_object(bucket_name, False)
 
     def write_result_object(self, bucket_name: str = '', final: bool = False) -> None:
         """
@@ -1396,24 +1426,111 @@ class CephGapScanner:
         else:
             self.bucket_gap_results_obj_count = 0
 
+    def repeat_on(self) -> bool:
+        """Whether this bucket's scan checks for repeated data."""
+        return self.repeat_checker is not None and self.do_repeat
+
     def start_bucket(self, bucket_name, match: str = '') -> None:
         """
-        Initialize processing for a bucket.
+        Initialize processing for a bucket, for the checks set by do_gaps and
+        do_repeat ( see bucket_scan_plan ).  The bucket's results are replaced, except
+        those of a check this scan doesn't make: a gap scan alone keeps the stored
+        repeated data ( and its checks ), a repeated data check alone the stored gaps.
 
         Args:
             bucket_name (str): Name of the bucket to process
             match (str): Prefix match filter for objects
         """
-        self.delete_gap_objects([ bucket_name ])
+        old = self.get_bucket_meta(bucket_name) or {}
+        self.upgrade_bucket_meta(old)
+        keep = None
+        if self.do_gaps and not self.repeat_on():
+            keep = "repeated_data"
+        elif self.repeat_on() and not self.do_gaps:
+            keep = "missing_rados_objects"
+        carried = self.read_kept_results(bucket_name, keep)
+        self.delete_gap_objects([ bucket_name ], keep_checks=keep == "repeated_data")
         shardid = self.hash_bucket_name(bucket_name)
-        logger.debug("Setting bucket start metadata to sync shard %i", shardid)
-        sync_metadata = { "hostname": self.MYHOST, "pid": self.MYPID, "bucket_object_count": self.bucket_object_count,
-                         "bucket_objects_processed": self.bucket_objects_processed,
-                         "bucket_objects_with_gaps": self.bucket_objects_with_gaps,
-                         "rados_obj_count": 0, "gap_count": 0, "start_time": round(time.time(),3),
-                         "end_time": 0, "match": match }
+        now = round(time.time(), 3)
+        if self.do_gaps:
+            logger.debug("Setting bucket start metadata to sync shard %i", shardid)
+            sync_metadata = { "hostname": self.MYHOST, "pid": self.MYPID, "bucket_object_count": self.bucket_object_count,
+                             "bucket_objects_processed": self.bucket_objects_processed,
+                             "bucket_objects_with_gaps": self.bucket_objects_with_gaps,
+                             "rados_obj_count": 0, "gap_count": 0, "start_time": now,
+                             "end_time": 0, "match": match }
+            # The repeated data check's state stays: it is kept, or replaced below
+            sync_metadata.update({k: v for k, v in old.items() if k.startswith("repeat_")})
+            sync_metadata.setdefault("repeat_scan_time", 0)   # Never checked for repeated data
+        else:
+            sync_metadata = dict(old, hostname=self.MYHOST, pid=self.MYPID)
+        if self.repeat_on():
+            # Its results are being replaced: not checked until this check completes
+            sync_metadata.update({"repeat_scan_time": 0, "repeat_start_time": now, "repeat_error": ""})
+        sync_metadata["meta_version"] = self.META_VERSION
         self.ceph.write_syncpool_omap(f"{self.SYNC_OBJECT_NAME}.{shardid}", bucket_name, json.dumps(sync_metadata))
+        if carried:
+            logger.info("Keeping the stored %s of %i S3 object(s) in %s", "gaps" if keep == "missing_rados_objects"
+                        else "repeated data", len(carried), bucket_name)
+            self.restore_results(bucket_name, carried)
         self.touch_sync_state(bucket_name,0)
+
+    def read_kept_results(self, bucket_name: str, keep: Optional[str]) -> Dict[str, Dict]:
+        """
+        The stored results of a bucket to carry over: each S3 object's entry under
+        keep ( "missing_rados_objects" or "repeated_data" ) and its epoch.
+        """
+        if keep is None:
+            return {}
+        kept = {}
+        for object_name, entry in self.read_gap_results(bucket_name).items():
+            if entry.get(keep):
+                kept[object_name] = {"epoch": entry.get("epoch"), keep: entry[keep]}
+        return kept
+
+    def restore_results(self, bucket_name: str, carried: Dict[str, Dict]) -> None:
+        """Add carried over results ( see read_kept_results ), counted as this scan's."""
+        with self.results_lock:
+            for object_name, entry in carried.items():
+                for rados_object in entry.get("missing_rados_objects", []):
+                    self._add_result_entry(bucket_name, object_name, rados_object, entry.get("epoch"))
+                if "repeated_data" in entry:
+                    self._add_repeat_entry(bucket_name, object_name, entry["repeated_data"], entry.get("epoch"), new=False)
+
+    def upgrade_bucket_meta(self, meta: Dict) -> bool:
+        """
+        Bring a bucket's sync state up to META_VERSION ( in place ); True if it changed.
+        Before 6.1 a scan's end_time was also its repeated data check's, if it made
+        one ( it then stored repeat_period ).
+        """
+        if not meta or meta.get("meta_version", 1) >= self.META_VERSION:
+            return False
+        if "repeat_scan_time" not in meta:
+            checked = "repeat_period" in meta and meta.get("end_time", 0)
+            meta["repeat_scan_time"] = meta["end_time"] if checked else 0
+            meta["repeat_match"] = meta.get("match", "") if checked else ""
+        meta["meta_version"] = self.META_VERSION
+        return True
+
+    def upgrade_stored_meta(self, bucket_name: str) -> None:
+        """Upgrade a bucket's stored sync state ( see upgrade_bucket_meta ), unless it is being scanned."""
+        if not self.acquire_bucket_lock(bucket_name):
+            return
+        try:
+            meta = self.get_bucket_meta(bucket_name)
+            if meta and self.upgrade_bucket_meta(meta):
+                self.ceph.write_syncpool_omap(f"{self.SYNC_OBJECT_NAME}.{self.hash_bucket_name(bucket_name)}",
+                                              bucket_name, json.dumps(meta))
+                self.run_counts["metadata upgraded"] += 1
+                logger.info("Bucket %s: sync state upgraded ( last repeated data check: %s )", bucket_name,
+                            self.format_time(meta["repeat_scan_time"]) if meta["repeat_scan_time"] else "never")
+        finally:
+            self.release_bucket_lock(bucket_name)
+
+    @staticmethod
+    def format_time(epoch: float) -> str:
+        """An epoch as local time."""
+        return datetime.fromtimestamp(epoch).strftime('%Y-%m-%d %H:%M:%S')
 
     def get_bucket_meta(self, bucket_name: str) -> Union[Dict, bool]:
         """
@@ -1464,11 +1581,17 @@ class CephGapScanner:
             bucket_name (str): Name of the bucket that was processed
             rados_obj_count (int): Count of RADOS objects processed
         """
-        update_data = { "end_time": round(time.time(),3), "gap_count": self.bucket_gap_count,
-                        "bucket_object_count": self.bucket_object_count, "rados_obj_count": rados_obj_count,
-                        "bucket_objects_processed": self.bucket_objects_processed,
-                        "bucket_objects_with_gaps": self.bucket_objects_with_gaps,
-                        **self.repeat_stats() }
+        now = round(time.time(),3)
+        update_data = {}
+        if self.do_gaps:
+            update_data = { "end_time": now, "gap_count": self.bucket_gap_count,
+                            "bucket_object_count": self.bucket_object_count, "rados_obj_count": rados_obj_count,
+                            "bucket_objects_processed": self.bucket_objects_processed,
+                            "bucket_objects_with_gaps": self.bucket_objects_with_gaps }
+        if self.repeat_on():
+            update_data.update({ **self.repeat_stats(), "repeat_scan_time": now, "repeat_match": self.match,
+                                 "repeat_error": "" })
+        update_data["meta_version"] = self.META_VERSION
         self.update_bucket(bucket_name, update_data)
         self.touch_sync_state(bucket_name, rados_obj_count)
         self.bucket_gap_count = 0
@@ -1485,12 +1608,20 @@ class CephGapScanner:
             error (str): Description of the failure
         """
         logger.error("Scan of bucket %s failed: %s", bucket_name, error)
-        update_data = { "end_time": 0, "failed_time": round(time.time(),3), "error": error,
-                        "gap_count": self.bucket_gap_count,
-                        "bucket_object_count": self.bucket_object_count, "rados_obj_count": rados_obj_count,
-                        "bucket_objects_processed": self.bucket_objects_processed,
-                        "bucket_objects_with_gaps": self.bucket_objects_with_gaps,
-                        **self.repeat_stats() }
+        self.run_counts["failed"] += 1
+        now = round(time.time(),3)
+        update_data = {}
+        if self.do_gaps:
+            update_data = { "end_time": 0, "failed_time": now, "error": error,
+                            "gap_count": self.bucket_gap_count,
+                            "bucket_object_count": self.bucket_object_count, "rados_obj_count": rados_obj_count,
+                            "bucket_objects_processed": self.bucket_objects_processed,
+                            "bucket_objects_with_gaps": self.bucket_objects_with_gaps }
+        if self.repeat_on():
+            # Not checked: due again ( the period is not recorded as checked )
+            update_data.update({ **{k: v for k, v in self.repeat_stats().items() if k != "repeat_period"},
+                                 "repeat_scan_time": 0, "repeat_failed_time": now, "repeat_error": error })
+        update_data["meta_version"] = self.META_VERSION
         self.update_bucket(bucket_name, update_data)
         self.touch_sync_state(bucket_name, rados_obj_count)
         self.bucket_gap_count = 0
@@ -1498,7 +1629,7 @@ class CephGapScanner:
 
     def repeat_stats(self) -> Dict:
         """The bucket's repeated data counts, for its sync state ( none unless --check-repeat )."""
-        if self.repeat_checker is None:
+        if not self.repeat_on():
             return {}
         return {"repeat_count": self.bucket_repeat_count, "repeat_checked": self.bucket_repeat_checked,
                 "repeat_unchecked": self.bucket_repeat_unchecked, "repeat_period": self.repeat_checker.period}
@@ -2000,9 +2131,25 @@ class CephGapScanner:
                         if data['hostname'] in running_hosts and str(data['pid']) in running_hosts[data['hostname']]:
                             state = f"active on host {data['hostname']} (pid: {data['pid']})"
                         output_line += f"Scan Started: {dt} ({state})"
+                    output_line += self.repeat_check_status(data, running_hosts)
                     print(output_line)
             else:
                 print("  No bucket state available.")
+
+    def repeat_check_status(self, data: Dict, running_hosts: Dict) -> str:
+        """For -r: when a bucket was last checked for repeated data, and any check in progress or failed."""
+        status = ""
+        done = data.get("repeat_scan_time", 0)
+        if done:
+            status = f" Repeated data checked: {self.format_time(done)}."
+        if data.get("repeat_error"):
+            status += f" Repeated data check FAILED: {data['repeat_error']}."
+        elif data.get("repeat_start_time", 0) > done and data.get("end_time", 0):
+            # A repeated data check alone ( the gap scan's state is shown above )
+            active = data.get("hostname") in running_hosts and str(data.get("pid")) in running_hosts[data["hostname"]]
+            state = f"active on host {data['hostname']} (pid: {data['pid']})" if active else "never completed"
+            status += f" Repeated data check started: {self.format_time(data['repeat_start_time'])} ({state})."
+        return status
 
     def prometheus_exporter(self) -> None:
         """
@@ -2212,7 +2359,7 @@ class CephGapScanner:
             if 0 in results:
                 return self.found_size(rados_object, locator)
 
-        if all(r == -errno.ENOENT for r in results) \
+        if all(r == -errno.ENOENT for r in results) and self.do_gaps \
                 and self.false_gap_suspect(rados_object, op_obj['user_object'], op_obj.get('marker')):
             self.suspect_gaps.append((op_obj['user_object'], rados_object))
         elif all(r == -errno.ENOENT for r in results):
@@ -2254,23 +2401,55 @@ class CephGapScanner:
         Returns:
             bool: True if the bucket should be scanned
         """
-        bucket_meta = self.get_bucket_meta(bucket_name)
-        if not bucket_meta:
+        return any(self.bucket_scan_plan(bucket_name))
+
+    def bucket_scan_plan(self, bucket_name: str, meta: Optional[Dict] = None) -> Tuple[bool, bool]:
+        """
+        Which checks a bucket is due, from its sync state: ( gap scan, repeated data
+        check ).  Each is due if it never completed, completed more than the maximum
+        age ago, or covered a narrower -m prefix.  A repeated data check is due only
+        with --check-repeat, and also if it was made with another period.
+
+        Args:
+            bucket_name (str): Name of the bucket
+            meta (Dict): Its sync state, if already read
+
+        Returns:
+            Tuple[bool, bool]: ( gap scan due, repeated data check due )
+        """
+        if meta is None:
+            meta = self.get_bucket_meta(bucket_name)
+        want_repeat = self.repeat_checker is not None
+        if not meta:
+            return True, want_repeat
+        meta = dict(meta)
+        self.upgrade_bucket_meta(meta)
+        gaps = self.check_due(bucket_name, "gap scan", meta.get("end_time", 0), meta.get("match", ""))
+        repeat = False
+        if want_repeat:
+            repeat = self.check_due(bucket_name, "repeated data check", meta.get("repeat_scan_time", 0),
+                                    meta.get("repeat_match", ""))
+            if not repeat and meta.get("repeat_period") != self.repeat_checker.period:
+                logger.info("Bucket %s: last repeated data check used a period of %s, not %i.  Processing again.",
+                            bucket_name, meta.get("repeat_period"), self.repeat_checker.period)
+                repeat = True
+        return gaps, repeat
+
+    def check_due(self, bucket_name: str, what: str, completed: float, scanned_match: str) -> bool:
+        """Whether a check last completed at completed ( 0: never ) for prefix scanned_match is due."""
+        if not completed:
+            logger.info("Bucket %s: no completed %s.  Processing.", bucket_name, what)
             return True
-
-        dt = datetime.fromtimestamp(bucket_meta["end_time"]).strftime('%Y-%m-%d %H:%M:%S')
+        dt = self.format_time(completed)
         hum = self.seconds_to_human(self.max_age)
-        scanned_match = bucket_meta.get("match", "")
-
-        if time.time() - bucket_meta["end_time"] > int(self.max_age):
-            logger.info("Bucket %s end time ( %s ) is more than %s old.  Processing again.", bucket_name, dt, hum)
+        if time.time() - completed > int(self.max_age):
+            logger.info("Bucket %s: last %s ( %s ) is more than %s old.  Processing again.", bucket_name, what, dt, hum)
             return True
         if not self.match.startswith(scanned_match):
-            logger.info("Bucket %s last scan ( %s ) only covered prefix '%s', not '%s'.  Processing again.",
-                        bucket_name, dt, scanned_match, self.match)
+            logger.info("Bucket %s: last %s ( %s ) only covered prefix '%s', not '%s'.  Processing again.",
+                        bucket_name, what, dt, scanned_match, self.match)
             return True
-
-        logger.info("Bucket %s end time ( %s ) is less than %s old.  Skipping.", bucket_name, dt, hum)
+        logger.info("Bucket %s: last %s ( %s ) is less than %s old.  Skipping it.", bucket_name, what, dt, hum)
         return False
 
     def process_bucket(self, bucket_name: str) -> None:
@@ -2296,10 +2475,15 @@ class CephGapScanner:
         self.repair_pending = []
 
         logger.info("Checking %s via sync state", bucket_name)
-        if not self.bucket_needs_scan(bucket_name):
+        meta = self.get_bucket_meta(bucket_name)
+        if not any(self.bucket_scan_plan(bucket_name, meta)):
+            if meta and meta.get("meta_version", 1) < self.META_VERSION:
+                self.upgrade_stored_meta(bucket_name)
+            self.run_counts["skipped: recently scanned"] += 1
             return None
 
         if not self.acquire_bucket_lock(bucket_name):
+            self.run_counts["skipped: being scanned by another process"] += 1
             if logger.isEnabledFor(logging.INFO):
                 is_scanning = self.is_bucket_scanning(bucket_name)
                 if is_scanning:
@@ -2312,14 +2496,43 @@ class CephGapScanner:
         try:
             # Re-check under the lock: another process may have finished this bucket
             # between our first check and our taking the lock.
-            if not self.bucket_needs_scan(bucket_name):
+            plan = self.bucket_scan_plan(bucket_name)
+            if not any(plan):
+                self.run_counts["skipped: recently scanned"] += 1
                 return None
+            self.do_gaps, self.do_repeat = plan
+            self.count_scan()
             self.scan_bucket(bucket_name)
             self.queue_repairs(bucket_name)
         finally:
+            self.do_gaps = self.do_repeat = True
             self.release_bucket_lock(bucket_name)
 
         return None
+
+    def count_scan(self) -> None:
+        """Count a bucket scan, by the checks it makes, for the run summary."""
+        if self.do_gaps and self.repeat_on():
+            self.run_counts["scanned: gaps and repeated data"] += 1
+        elif self.do_gaps:
+            self.run_counts["scanned: gaps"] += 1
+        else:
+            self.run_counts["scanned: repeated data"] += 1
+
+    def report_run(self) -> None:
+        """Log how many buckets this run scanned ( by checks made ) and skipped ( by reason )."""
+        counts = self.run_counts
+        scanned = {k[9:]: v for k, v in counts.items() if k.startswith("scanned: ")}
+        skipped = {k[9:]: v for k, v in counts.items() if k.startswith("skipped: ")}
+        def detail(parts: Dict[str, int]) -> str:
+            return f" ( {', '.join(f'{k}: {v}' for k, v in sorted(parts.items()))} )" if parts else ""
+        line = (f"Run complete: {sum(scanned.values())} bucket(s) scanned{detail(scanned)}, "
+                f"{sum(skipped.values())} skipped{detail(skipped)}")
+        if counts.get("failed"):
+            line += f", {counts['failed']} failed"
+        if counts.get("metadata upgraded"):
+            line += f", {counts['metadata upgraded']} bucket sync state(s) upgraded"
+        logger.critical(line)
 
     @staticmethod
     def split_object_key(object_name: str) -> Tuple[str, Optional[str]]:
@@ -2596,7 +2809,7 @@ class CephGapScanner:
             group (Dict): The S3 object's RADOS objects and their sizes
         """
         checker = self.repeat_checker
-        if checker is None or group["multipart"] or len(group["heads"]) != 1:
+        if checker is None or not self.do_repeat or group["multipart"] or len(group["heads"]) != 1:
             return
         head = group["heads"][0]
         head_size = group["sizes"].get(head)
@@ -2667,7 +2880,9 @@ class CephGapScanner:
             logger.debug("Bucket %s has zero objects.  Skipping.", bucket_name)
             now_time = round(time.time(),3)
             self.output_status(bucket_name, bucket_rados_obj_count, now_time - start_time)
-            self.update_bucket(bucket_name, { "total_time_secs": round(now_time - start_time,3), "objects_per_sec": 0.0 })
+            prefix = "" if self.do_gaps else "repeat_"
+            self.update_bucket(bucket_name, { f"{prefix}total_time_secs": round(now_time - start_time,3),
+                                              f"{prefix}objects_per_sec": 0.0 })
             self.end_bucket(bucket_name,bucket_rados_obj_count)
             return None
 
@@ -2849,7 +3064,9 @@ class CephGapScanner:
         total_time = now_time - start_time
         # Whole-bucket average: RADOS objects submitted over the full scan time (including 'bucket stats').
         objects_per_sec = round(bucket_rados_obj_count / total_time, 1) if total_time > 0 else 0.0
-        self.update_bucket(bucket_name, { "total_time_secs": round(total_time,3), "objects_per_sec": objects_per_sec })
+        prefix = "" if self.do_gaps else "repeat_"   # A repeated data check alone keeps the gap scan's
+        self.update_bucket(bucket_name, { f"{prefix}total_time_secs": round(total_time,3),
+                                          f"{prefix}objects_per_sec": objects_per_sec })
         if brl.returncode != 0:
             self.fail_bucket(bucket_name, bucket_rados_obj_count, f"'bucket radoslist' exited with code {brl.returncode}")
         elif malformed_lines:
@@ -2999,6 +3216,7 @@ class CephGapScanner:
                     self.process_bucket(bucket)
                 else:
                     logger.debug("Found %s in exclude_bucket_list, skipping.", bucket)
+            self.report_run()
             return None
 
         # If we get here, we're processing -all- buckets.  The listing is streamed
@@ -3029,8 +3247,10 @@ class CephGapScanner:
                     logger.debug("Found %s in exclude_bucket_list, skipping.", bucket)
         except BucketListError as e:
             logger.critical("Bucket listing failed part way through processing: %s.  Exiting.", e)
+            self.report_run()
             sys.exit(1)
 
+        self.report_run()
         return None
 
 # End class CephGapScanner
@@ -3748,7 +3968,9 @@ def main() -> None:
     """
 
     parser = argparse.ArgumentParser(description="Multi-run / Multi-host capable rgw-gap-list tool")
-    parser.add_argument("-a", "--maxage",  default = 7*86400, type=int, help="Maximum age (in seconds) of last scan before rescan is forced.  Default 7 days.")
+    parser.add_argument("-a", "--maxage",  default = 7*86400, type=int,
+                        help="Maximum age (in seconds) of a bucket's last gap scan ( and with --check-repeat, of its last "
+                             "repeated data check ) before it is made again.  Default 7 days.")
     parser.add_argument("-b", "--bucketlist",  default = '', help="Optional: Bucket(s) to operate on, default is all buckets, quoted space separated list is supported. Supercedes -l.")
     parser.add_argument("-e", "--excludelist",  default = '', help="Optional: Bucket(s) to skip, default is process all buckets, quoted space separated list is supported. Supercedes -f.")
     parser.add_argument("-f", "--excludefile", default = '', help="Optional: File with list of bucket(s) to skip, should be one bucket name per line.")

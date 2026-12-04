@@ -10,7 +10,7 @@ The `rgw-gap-list` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
-Current version: **6.0** (see the change log at the top of `usr/bin/rgw-gap-list`).
+Current version: **6.1** (see the change log at the top of `usr/bin/rgw-gap-list`).
 
 ## How It Works
 
@@ -77,8 +77,23 @@ rgw-gap-list --check-repeat --rgw_get_obj_max_req_size 4M
 - `--rgw_get_obj_max_req_size` sets the period. If the cluster's value has since been changed (for example as a workaround), give the value the copies were made with.
 - Compressed and encrypted objects (including SSE-C) can't be checked from RADOS, because their stored data is not the object's data.
 - `-g` lists damaged objects as `s3://<bucket>/<object> REPEATED DATA <head> <size> period <period>`, and `-x` checks them again (dropping those whose data now matches the ETag, or that are gone).
-- `-r` shows, per bucket scanned with `--check-repeat`, how many objects were found and how many were checked (and any that couldn't be read). Each version in a versioned bucket is checked on its own, and is reported as `<object>[<version id>]`.
+- `-r` shows, per bucket scanned with `--check-repeat`, how many objects were found and how many were checked (and any that couldn't be read), and when it was last checked. Each version in a versioned bucket is checked on its own, and is reported as `<object>[<version id>]`.
 - `--promexport` exports `rgw_gap_repeated_data_objects` per bucket.
+
+#### When buckets are checked
+
+The gap scan and the repeated data check are scheduled on their own. A bucket's sync state records when its last gap scan completed (`end_time`) and when it was last checked for repeated data (`repeat_scan_time`, 0 if never). Each check is due when it never completed, completed more than `-a` ago, or covered a narrower `-m` prefix; a repeated data check is also due when it used another period. A run makes only the checks that are due:
+
+| Last gap scan | Last repeated data check | Plain run | `--check-repeat` run |
+|---|---|---|---|
+| within `-a` | within `-a` | skipped | skipped |
+| within `-a` | due | skipped | repeated data only |
+| due | within `-a` | gaps only | gaps only |
+| due | due | gaps only | both |
+
+A check made alone keeps the other check's stored results: a repeated data check keeps the stored gaps, and a gap scan keeps the stored repeated data and its checks. A failed repeated data check is recorded (`-r` shows it) and is due again on the next run; the gap scan's state is untouched. Sync state written by earlier versions is upgraded in place without a scan: a bucket last scanned with `--check-repeat` counts as checked when that scan ended, any other as never checked.
+
+Each scan run ends with a summary of the buckets it scanned and skipped, e.g. `Run complete: 12 bucket(s) scanned ( gaps: 2, repeated data: 10 ), 40 skipped ( recently scanned: 39, being scanned by another process: 1 )`.
 
 `-x --source-search` confirms each one and looks for an intact copy of the data. It writes nothing:
 
@@ -89,7 +104,7 @@ rgw-gap-list -x --source-search -j > repeated-data.json
 
 - It reads the object's manifest (`radosgw-admin object stat`) and its data. The object is **CONFIRMED** if the MD5 of its data differs from its ETag and its head repeats every period. It is **NOT CONFIRMED** if its data matches the ETag, or doesn't repeat (other damage). The other outcomes are **GONE**, **SKIPPED** (multipart, compressed or encrypted) and **ERROR**.
 - A damaged copy shares nothing with its source, so the source is found through the data. The object's bucket index is listed once per batch (`bi list`) for objects with the same ETag and size, and each one's data is read. **INTACT** names one whose MD5 matches the ETag. **DAMAGED** means only other damaged copies were found. **NOT FOUND** means none was found, as for a copy made onto itself. When the bucket holds no intact source, a warning is logged.
-- Each result is printed under its object (`  check <time>: CONFIRMED ...; source: INTACT ...; repair: READY ...`) and stored with the bucket's results: `-g` shows each object's last check, and `-r` and `--promexport` (`rgw_gap_repeated_data_checks`) count the outcomes. Stored checks are removed when the bucket is rescanned, and by `-d`.
+- Each result is printed under its object (`  check <time>: CONFIRMED ...; source: INTACT ...; repair: READY ...`) and stored with the bucket's results: `-g` shows each object's last check, and `-r` and `--promexport` (`rgw_gap_repeated_data_checks`) count the outcomes. Stored checks are removed when the bucket is checked for repeated data again, and by `-d`.
 
 ### Repairing repeated data (RADOS level)
 
@@ -176,7 +191,7 @@ OPTS="-p 'my_pool1 my_pool2' --namespace my-namespace"
 Values containing spaces (bucket and pool lists) can be single-quoted inside `OPTS`, as above: systemd passes a quoted value as one argument (verified with systemd 252 on RHEL 9 and systemd 262).
 
 The available options include (see `rgw-gap-list --help` or `man rgw-gap-list` for full details):
-- `-a MAXAGE`: Rescan buckets whose last scan is older than this many seconds (default 7 days)
+- `-a MAXAGE`: Rescan buckets whose last gap scan (or, with `--check-repeat`, repeated data check) is older than this many seconds (default 7 days); see "When buckets are checked"
 - `-b BUCKETLIST`: Bucket(s) to operate on (space-separated list). Listed buckets still honor `-a`; use `-a 1` to force a rescan. Invalid bucket names in `-b`, `-l`, `-e` and `-f` are reported on stderr and skipped
 - `-l LISTFILE`: File with list of buckets to operate on, one per line
 - `-e EXCLUDELIST`: Bucket(s) to skip (space-separated list)
