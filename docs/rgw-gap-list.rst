@@ -189,6 +189,17 @@ Options
 
    Confirm --repair while scanning: repeated data is repaired without review.
 
+.. option:: --per-shard [MIN_SHARDS]
+
+   Scan buckets with at least MIN_SHARDS ( default 97 ) bucket index shards
+   one index shard at a time, instead of with ``bucket radoslist``, with any
+   other processes scanning the bucket ( see `Index shard scans`_ ).  Needs
+   ``ceph-dencoder``.
+
+.. option:: --shard-jobs N
+
+   With --per-shard: index shards scanned at once by this process.  Default 4.
+
 Repeated data
 =============
 
@@ -274,6 +285,34 @@ which checks and repairs it while the scan moves on; the process waits for it
 at the end.  A process stopped by a signal leaves the queued buckets
 unchecked: run ``-x --repair`` for them.
 
+Index shard scans
+=================
+
+With --per-shard, a bucket with at least MIN_SHARDS index shards is scanned
+one index shard at a time, by --shard-jobs threads in each process and by
+every process that reaches it, so one huge bucket is not limited to one
+``bucket radoslist`` stream.  Smaller buckets are still scanned with
+``bucket radoslist``.
+
+An index shard's RADOS objects are listed as ``bucket radoslist`` lists them:
+its entries ( ``radosgw-admin bi list --shard-id`` ), each head's manifest
+( decoded by ``ceph-dencoder`` ), every version and its OLH, and the parts of
+incomplete multipart uploads, listed under ``<upload prefix>.<part number>``.
+DLO / SLO segments are not followed into other buckets, and an object whose
+head can't be read fails its index shard rather than being left out.  -i
+limits the stats in flight across all of a process's index shards.
+
+Index shard scans hold ``lock.<bucket>`` shared, so they never run alongside
+a ``bucket radoslist`` scan of the bucket.  The run is kept in
+``shard-state.<bucket>``, and each index shard is claimed with its own lock,
+``lock-shard.<bucket>:<shard>``.  Whoever finds every index shard done records
+the bucket's totals.  If only failed index shards are left, the bucket is
+marked FAILED and the next scan rescans only those.  A new run starts after
+the maximum age ( -a ), or when the bucket's index shard count, its marker or
+the -m prefix changes.  Gaps are stored per index shard
+( ``results.<bucket>:<run>/<shard>.<n>`` ) and read by -g, -x, -r and
+--promexport as any other bucket's; -r shows a run's progress.
+
 Multi-process operation
 =======================
 
@@ -284,7 +323,8 @@ objects in the sync namespace:
 - Each bucket is claimed with an exclusive RADOS lock (``lock.<bucket>``)
   before it is scanned, so a bucket is never scanned by two processes. Locks
   are renewed every 10 seconds and expire after 120 seconds if their holder
-  dies.
+  dies.  With --per-shard, processes share a large bucket instead, one index
+  shard each ( see `Index shard scans`_ ).
 - Creating, resizing and deleting the sync objects is serialized by a startup
   lock (``sync-init``), so instances started at the same moment do not race.
 - Every 10 seconds while scanning, each process refreshes its status (used by

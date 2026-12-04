@@ -10,7 +10,7 @@ The `rgw-gap-list` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
-Current version: **6.0** (see the change log at the top of `usr/bin/rgw-gap-list`).
+Current version: **7.0** (see the change log at the top of `usr/bin/rgw-gap-list`).
 
 ## How It Works
 
@@ -20,11 +20,27 @@ The head of an object whose name starts with `_` is stored under a RADOS locator
 
 A bucket scan that cannot be completed reliably (a failed `radosgw-admin` call, or RADOS stat errors other than "not found" that persist after retries) is marked **FAILED** rather than clean, and is rescanned on the next run.
 
+## Index Shard Scans (`--per-shard`)
+
+`bucket radoslist` lists a bucket from one process, so one huge bucket takes as long as one stream of it. With `--per-shard [MIN_SHARDS]`, a bucket with at least `MIN_SHARDS` bucket index shards (default 97) is scanned one index shard at a time instead, by `--shard-jobs` threads (default 4) in each process, and by every process that reaches it. Buckets with fewer index shards are still scanned with `bucket radoslist`. `ceph-dencoder` must be installed.
+
+For each index shard, the RADOS objects are listed as `bucket radoslist` lists them: the shard's entries (`radosgw-admin bi list --shard-id`), streamed in batches; each head's manifest, read from its xattrs (on threads of its own) and decoded by `ceph-dencoder`; every version of a versioned object and its OLH; and the parts of incomplete multipart uploads (from the upload's meta object), listed under `<upload prefix>.<part number>`. Listing runs ahead of the stats, which go through the same pipeline as a `bucket radoslist` scan; `-i` limits the stats in flight across all of a process's index shards. Two differences from `bucket radoslist`: DLO / SLO segments are not followed into other buckets (they are objects of their own, scanned with their bucket), and an object whose head can't be read fails its index shard, where `bucket radoslist` leaves it out silently.
+
+Processes coordinate through the sync namespace:
+
+- A bucket's index shard scans hold `lock.<bucket>` shared, so they never run alongside a `bucket radoslist` scan of it, which takes it exclusive.
+- Its run is kept in `shard-state.<bucket>`: the run, and each index shard's state (running, done or failed, with its host, counts and results). Each index shard is claimed with a lock of its own, `lock-shard.<bucket>:<shard>`, so it is scanned by one process.
+- Whoever finds every index shard done records the bucket's totals; the bucket is then complete, as after a `bucket radoslist` scan. If only failed index shards are left, with no one scanning them, the bucket is marked FAILED, and the next scan rescans only those.
+- A new run starts after the maximum age (`-a`), or when the bucket's index shard count (e.g. after a reshard), its marker, or the `-m` prefix changes.
+- Gaps are stored per index shard (`results.<bucket>:<run>/<shard>.<n>`); `-g`, `-x`, `-r` and `--promexport` read them as any other bucket's. The bucket's totals are recorded when its run finishes. `-r` shows a run in progress as `index shards: <done>/<total> done, <n> scanning, <n> failed`.
+
+On a test bucket of 86,073 objects (11 index shards), a `--per-shard` scan found the same 15 gaps in the same 86,799 RADOS objects as `bucket radoslist`. A single process was slower (30 s, against 14 s): reading heads and decoding manifests costs more than `bucket radoslist` does in C++. The gain is in spreading one huge bucket over several processes.
+
 ## Multi-Process / Multi-Host Operation
 
 Any number of instances can run at the same time, on one or several hosts, as long as they use the same sync pool (`-s`) and namespace (`-N`):
 
-- Each bucket is claimed with an exclusive RADOS lock (`lock.<bucket>`) before it is scanned, so a bucket is never scanned by two processes. Locks are renewed every 10 seconds and expire after 120 seconds if their holder dies.
+- Each bucket is claimed with an exclusive RADOS lock (`lock.<bucket>`) before it is scanned, so a bucket is never scanned by two processes. Locks are renewed every 10 seconds and expire after 120 seconds if their holder dies. With `--per-shard`, processes share a large bucket instead, one index shard each (see above).
 - Creating, resizing and deleting the sync objects is serialized by a startup lock (`sync-init`), so instances started at the same moment do not race.
 - Every 10 seconds while scanning, each process refreshes its status and, with `-vv`, logs a status line including its scan rate (objects/s over that interval). A process that has not refreshed its status for 120 seconds is considered dead.
 - When scanning all buckets, the bucket list is streamed from `radosgw-admin bucket list` (twice: once to count, once to process), so memory use stays flat regardless of the number of buckets.
@@ -197,6 +213,8 @@ The available options include (see `rgw-gap-list --help` or `man rgw-gap-list` f
 - `--source-search`: With `-x`, confirm repeated data, find sources and plan the repairs (dry run)
 - `--repair`: With `-x`, also repair them; while scanning, repair what `--check-repeat` finds (requires `--yes-i-really-really-mean-it`)
 - `--source-bucket BUCKET`: With `-x --repair` and a single `-b` bucket, also search this bucket for sources
+- `--per-shard [MIN_SHARDS]`: Scan buckets with at least MIN_SHARDS (default 97) index shards one index shard at a time, with other processes (see above; needs `ceph-dencoder`)
+- `--shard-jobs N`: With `--per-shard`, index shards scanned at once by each process (default 4)
 - `-j`: JSON output for `-g`, `-r` and `-x`
 - `--promexport`: Print Prometheus metrics
 - `-d`: Remove all sync, results and leftover lock objects (refused while other processes are active)
@@ -216,6 +234,7 @@ The timer can be customized by modifying the `OnCalendar` directive in the `.tim
 
 - Ceph RGW environment with proper access credentials (by default `client.admin`)
 - Python 3 with the Ceph `rados` bindings (e.g. `python3-rados`), and `radosgw-admin` in the `PATH`
+- For `--per-shard`: `ceph-dencoder` in the `PATH` (packaged with Ceph, e.g. in `ceph-base` or `ceph-common`)
 - Scripts (`rgw-gap-list`, and optionally `rgw-gap-verify-versioned.sh`) installed in `/usr/bin/`. **Note:** Ceph's `ceph-common` package ships an older shell script with the same path (`/usr/bin/rgw-gap-list`); installing this tool replaces it, and a `ceph-common` update or reinstall may silently restore the packaged script, so re-check `/usr/bin/rgw-gap-list` after Ceph package updates.
 - Systemd service manager
 
