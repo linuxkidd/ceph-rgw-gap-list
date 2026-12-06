@@ -1,4 +1,4 @@
-.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 6.1" "User Commands"
+.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 6.2" "User Commands"
 .SH NAME
 rgw-gap-list \- Ceph RGW bucket gap detection and consistency checking tool
 .SH SYNOPSIS
@@ -56,7 +56,7 @@ Specify a prefix match for the object names. Only objects matching this prefix w
 What namespace to use for sync / results objects. Default: rgw-gap-list.
 .TP
 \fB\-p POOL, \-\-pool POOL\fR
-Bucket Data Pool(s), default 'default.rgw.buckets.data default.rgw.buckets.non-ec', quoted space separated list is supported. An empty value means the default.
+Bucket Data Pool(s), default 'default.rgw.buckets.data default.rgw.buckets.non-ec', quoted space separated list is supported. An empty value means the default. Each pool named must exist; a missing default pool is skipped with a warning.
 .TP
 \fB\-\-promexport\fR
 Prometheus Export: gap counts per bucket and kind, repeated data objects per bucket (\fBrgw_gap_repeated_data_objects\fR) and the outcomes of their last check (\fBrgw_gap_repeated_data_checks\fR), bucket scan states, last completion time, and active hosts / processes.  All other processing and output options are ignored if this flag is specified.
@@ -135,6 +135,16 @@ Creating, resizing and deleting the sync objects is serialized by a startup lock
 Every 10 seconds while scanning, each process refreshes its status (used by \fB\-r\fR) and, with \fB\-vv\fR, logs a status line including its objects/s rate. A process that has not refreshed its status for 120 seconds is considered dead.
 .PP
 When scanning all buckets, the bucket list is streamed from \fBradosgw\-admin bucket list\fR (twice: once to count, once to process), so memory use does not grow with the number of buckets.
+.SH EXIT STATUS
+.TP
+.B 0
+The run completed. Damage found is reported (\fB\-g\fR, \fB\-x\fR, \fB\-\-promexport\fR), not an error.
+.TP
+.B 1
+A bucket's scan failed, a stored result could not be verified (\fB\-x\fR), a repeated data check or repair failed, a \fB\-l\fR / \fB\-f\fR file can't be read, a pool named with \fB\-p\fR or the sync pool doesn't exist, or the cluster can't be reached.
+.TP
+.B 2
+The command line is invalid (an unknown option, or options that can't be used together).
 .SH EXAMPLES
 .TP
 Check all buckets with default settings:
