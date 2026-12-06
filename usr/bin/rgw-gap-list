@@ -197,7 +197,8 @@ Usage can be had by passing '--help' to the script.
   rgw_get_obj_max_req_size bytes ( see v6.0 ) are listed by '-g' / '-x' as
   "s3://<bucket>/<object> REPEATED DATA <head> <size> period <period>";
   confirm them, find an intact source and plan their repair with
-  '-x --source-search', and repair them with '-x --repair' ( see the README ).
+  '-x --source-search', and repair them with '-x --repair' ( see
+  docs/repeated-data-repair.md ).
 - A bucket whose scan could not be completed reliably ( radosgw-admin failure,
   persistent RADOS stat errors ) is reported as FAILED by '-r' and is rescanned
   on the next run.
