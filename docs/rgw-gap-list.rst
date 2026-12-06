@@ -111,7 +111,8 @@ Options
 
    Bucket Data Pool(s) as a quoted space separated list, default 
    'default.rgw.buckets.data default.rgw.buckets.non-ec'. An empty value
-   means the default.
+   means the default. Each pool named must exist; a missing default pool is
+   skipped with a warning.
 
 .. option:: --promexport
 
@@ -319,6 +320,23 @@ objects in the sync namespace:
 When scanning all buckets, the bucket list is streamed from
 ``radosgw-admin bucket list`` (twice: once to count, once to process), so
 memory use does not grow with the number of buckets.
+
+Exit status
+===========
+
+0
+   The run completed. Damage found is reported (``-g``, ``-x``,
+   ``--promexport``), not an error.
+
+1
+   A bucket's scan failed, a stored result could not be verified (``-x``), a
+   repeated data check or repair failed, a ``-l`` / ``-f`` file can't be
+   read, a pool named with ``-p`` or the sync pool doesn't exist, or the
+   cluster can't be reached.
+
+2
+   The command line is invalid (an unknown option, or options that can't be
+   used together).
 
 Examples
 ========

@@ -10,7 +10,7 @@ The `rgw-gap-list` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
-Current version: **6.1** (see the change log at the top of `usr/bin/rgw-gap-list`).
+Current version: **6.2** (see the change log at the top of `usr/bin/rgw-gap-list`).
 
 ## How It Works
 
@@ -103,7 +103,7 @@ rgw-gap-list -x --source-search -j > repeated-data.json
 ```
 
 - It reads the object's manifest (`radosgw-admin object stat`) and its data. The object is **CONFIRMED** if the MD5 of its data differs from its ETag and its head repeats every period. It is **NOT CONFIRMED** if its data matches the ETag, or doesn't repeat (other damage). The other outcomes are **GONE**, **SKIPPED** (multipart, compressed or encrypted) and **ERROR**.
-- A damaged copy shares nothing with its source, so the source is found through the data. The object's bucket index is listed once per batch (`bi list`) for objects with the same ETag and size, and each one's data is read. **INTACT** names one whose MD5 matches the ETag. **DAMAGED** means only other damaged copies were found. **NOT FOUND** means none was found, as for a copy made onto itself. When the bucket holds no intact source, a warning is logged.
+- A damaged copy shares nothing with its source, so the source is found through the data. The object's bucket index is listed once per batch (`bi list`, one index shard at a time) for objects with the same ETag and size, and each one's data is read. If a listing can't be completed, the source is reported as ERROR rather than NOT FOUND. **INTACT** names one whose MD5 matches the ETag. **DAMAGED** means only other damaged copies were found. **NOT FOUND** means none was found, as for a copy made onto itself. When the bucket holds no intact source, a warning is logged.
 - Each result is printed under its object (`  check <time>: CONFIRMED ...; source: INTACT ...; repair: READY ...`) and stored with the bucket's results: `-g` shows each object's last check, and `-r` and `--promexport` (`rgw_gap_repeated_data_checks`) count the outcomes. Stored checks are removed when the bucket is checked for repeated data again, and by `-d`.
 
 ### Repairing repeated data (RADOS level)
@@ -413,7 +413,7 @@ The available options include (see `rgw-gap-list --help` or `man rgw-gap-list` f
 - `-c CONF`: Ceph conf file to use, default '/etc/ceph/ceph.conf'
 - `--ceph_client_name` / `--ceph_client_keyring`: Ceph client name (default `client.admin`) and keyring. Without a keyring, librados looks in its default locations for that client, e.g. `/etc/ceph/ceph.client.<name>.keyring`. If no keyring with that client's key is found, the tool exits at once with the paths it searched, instead of waiting out librados' 300 s connection timeout
 - `-i INFLIGHT`: The maximum number of asynchronous RADOS stat operations to allow to be in flight (default 15000). With `-x`, the number of objects being verified, each with one stat per data pool
-- `-p POOL`: Bucket Data Pool(s) to check (space-separated list)
+- `-p POOL`: Bucket Data Pool(s) to check (space-separated list). Each pool named must exist, or the tool exits with status 1; with the default pools, a missing one (such as no `.non-ec` pool) is skipped with a warning
 - `-s SYNCPOOL`: Synchronization pool to use
 - `-N NAMESPACE`, `--namespace NAMESPACE`: Namespace to use for sync/results objects
 - `-v`: Verbosity level (multiple -v's for higher verbosity - up to 3 maximum)
@@ -428,6 +428,12 @@ The available options include (see `rgw-gap-list --help` or `man rgw-gap-list` f
 - `-j`: JSON output for `-g`, `-r` and `-x`
 - `--promexport`: Print Prometheus metrics
 - `-d`: Remove all sync, results and leftover lock objects (refused while other processes are active)
+
+### Exit status
+
+- **0**: the run completed: every bucket due was scanned (or skipped as recently scanned or being scanned elsewhere), and, with `-x` or `--repair`, every result was verified and every repeated data check and repair was made. Damage found is reported, not an error: use `-g` / `-x` or `--promexport` for it.
+- **1**: something failed. A bucket's scan failed (the run summary counts it, and `-r` shows why), a stored result could not be verified (`-x`), a repeated data check or repair failed (ERROR / FAILED, shown by `-g`), a `-l` / `-f` file can't be read, a pool named with `-p` or the sync pool doesn't exist, or the cluster can't be reached.
+- **2**: the command line is invalid (an unknown option, or options that can't be used together).
 
 `-n`/`--norandom` is no longer needed (buckets are processed in listing order) and is accepted but ignored, so existing configurations keep working.
 

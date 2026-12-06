@@ -67,6 +67,8 @@
 #   -p, --pool POOL       Bucket Data Pool(s), default 'default.rgw.buckets.data
 #                         default.rgw.buckets.non-ec', quoted space separated
 #                         list is supported. An empty value means the default.
+#                         Each pool named must exist; a missing default pool is
+#                         skipped with a warning.
 #   --promexport          Prometheus Export. All other processing and output
 #                         options are ignored if this flag is specified.
 #   -s, --syncpool SYNCPOOL
