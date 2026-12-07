@@ -39,7 +39,7 @@ Each scan run ends with a summary of the buckets it scanned and skipped, e.g. `R
 ## Limitations and known issues
 
 - Only the pools of the cluster it connects to are checked. In a multisite configuration, scan each zone on its own.
-- An object name is read from `bucket radoslist`, where it ends with a newline. A name that holds a newline followed by text shaped like a RADOS object name of the bucket (`<marker>_...`, or `<id>.<n>.<n>_...`) is split there. Such names are very unlikely.
+- An object name is read from `bucket radoslist`, where it ends with a newline, and may hold newlines itself. Where a newline in it is followed by text shaped like a RADOS object name (`<marker>_...`, or `<id>.<n>.<n>_...`), the records around it are split the way their names best fit their RADOS objects: a head is named for its S3 object, multipart parts and their tails carry the name, and the RADOS objects of one S3 object are listed together. Names that fit equally well either way are split at the first such newline; that takes names made to look like the bucket's RADOS objects.
 - Parts of an incomplete multipart upload that `bucket radoslist` lists without their bucket and object name (seen with 19.2.1) are skipped, not checked.
 - Instances running a version older than 5.6 don't take the bucket locks, so they may scan a bucket at the same time as another process.
 - `-d` (remove all stored state) is refused while other processes are active.

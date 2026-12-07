@@ -2,10 +2,20 @@
 
 """
 By: Michael J. Kidd (linuxkidd)
-Last Revision: 2026-12-06
-Version: 6.2.1
+Last Revision: 2026-12-07
+Version: 6.2.2
 
 ## Major version change log
+v6.2.2: More object names that 'bucket radoslist' output was split wrongly
+        for ( see v6.2 ): a name starting with a newline failed the bucket's
+        scan, and a name holding a newline followed by the bucket's marker
+        ( '<marker>_' ) was split into two RADOS object names, a false gap.
+        Neither was checked for repeated data, so neither was repaired.  Where
+        a record can be split more than one way, the splits of the records
+        around it are now chosen together, the way their names fit their
+        RADOS objects best: a head is named for its S3 object, and an S3
+        object's RADOS objects are listed together ( 20.2.1 lists the tails of
+        some objects before their head )
 v6.2.1: '-g' and '-x' text output escapes a carriage return or newline in a
         name as '\\r' / '\\n', so each entry stays on one line ( '-j' output
         is unchanged: JSON escapes them already ).
@@ -3385,43 +3395,149 @@ def iter_radoslist(stream, bucket_marker: str) -> Iterator[Tuple[str, bytes, Opt
     """
     Parse 'bucket radoslist' output ( see RADOSLIST_FS ), read from a binary stream.
 
+    Between two separators is '<S3 object>\\n<next RADOS object>', and either name
+    may hold newlines, even ones followed by a bucket marker, so such a segment can
+    often be split more than one way.  The splits of a run of such segments are
+    chosen together, the way that fits best ( see fit ): a head is named for its S3
+    object, and the RADOS objects of one S3 object are listed together ( its tails
+    before or after its head ).  A segment that splits only one way ends the run,
+    so with ordinary names each record is parsed as soon as it is read.
+
     Yields:
         ( "object", RADOS object, S3 object ), ( "bare", RADOS object, None ) for a
         RADOS object listed without a name, or ( "malformed", output, None )
     """
     marker = bucket_marker.encode("utf-8", "surrogateescape") + b"_" if bucket_marker else None
 
-    def name_starts(data: bytes) -> bool:
-        """Whether data starts with a RADOS object name ( a bucket marker and '_' )."""
-        return bool(marker and data.startswith(marker)) or MARKER_RE.match(data) is not None
+    def marker_len(data: bytes) -> int:
+        """The length of the bucket marker and '_' data starts with, or 0."""
+        if marker and data.startswith(marker):
+            return len(marker)
+        match = MARKER_RE.match(data)
+        return match.end() if match else 0
+
+    def namespaced(data: bytes) -> bool:
+        """Whether data starts with a RADOS object name in a namespace ( '<marker>__' )."""
+        start = marker_len(data)
+        return start > 0 and data[start:start + 1] == b"_"
 
     def split_names(data: bytes) -> List[bytes]:
-        """Newline separated RADOS object names, which may hold newlines themselves."""
+        """
+        Newline separated bare RADOS object names, which may hold newlines themselves:
+        they are the parts of incomplete multipart uploads, so in a namespace
+        ( '<marker>__multipart_', '<marker>__shadow_' ).
+        """
         names: List[bytes] = []
         for part in data.split(b"\n"):
-            if names and not name_starts(part):
+            if names and not namespaced(part):
                 names[-1] += b"\n" + part
             else:
                 names.append(part)
         return names
 
-    def key_and_rest(data: bytes, final: bool = False) -> Optional[Tuple[bytes, bytes]]:
+    def fit(rados_object: bytes, key: bytes) -> int:
         """
-        An S3 object name, and the RADOS object name(s) after it, or None if they
-        can't be told apart: the first newline followed by a RADOS object name, else
-        ( not in the last record, which may have nothing after it ) the only newline.
+        How well an S3 object name fits a RADOS object listed with it: 3 for its head
+        ( see CephGapScanner.is_head_object ), 1 for a multipart part or tail named
+        for it, else 0.
         """
-        pos = data.find(b"\n")
-        while pos > 0:
-            if name_starts(data[pos + 1:]):
-                return data[:pos], data[pos + 1:]
-            pos = data.find(b"\n", pos + 1)
-        if not final and data.count(b"\n") == 1 and not data.startswith(b"\n"):
-            pos = data.index(b"\n")
-            return data[:pos], data[pos + 1:]
-        return None
+        start = marker_len(rados_object)
+        if not start:
+            return 0
+        oid = rados_object[start:]
+        name, instance = key, None
+        if key.endswith(b"]") and b"[" in key:
+            name, instance = key[:-1].rsplit(b"[", 1)
+        def plain(s3_name: bytes) -> bytes:
+            return b"_" + s3_name if s3_name.startswith(b"_") else s3_name
+        if oid == plain(key) or (instance and oid == (plain(name) if instance == b"null"
+                                                       else b"_:" + instance + b"_" + name)):
+            return 3
+        if oid.startswith(b"_multipart_" + name + b".") or oid.startswith(b"_shadow_" + name + b"."):
+            return 1
+        return 0
 
-    state, pending, buf = "first", b"", b""
+    Choice = Tuple[Optional[int], Optional[int]]
+
+    def choices(seg: bytes, first: bool, final: bool) -> List[Choice]:
+        """
+        The ways to split a segment: ( end of the S3 object name, start of the next
+        RADOS object ), in order of preference.  None for no name ( the first
+        segment ) or no RADOS object ( the last ); RADOS objects listed bare may come
+        between them.
+        """
+        names: List[int] = []
+        n = seg.find(b"\n")
+        while n >= 0:
+            if marker_len(seg[n + 1:n + 1 + len(marker or b"") + 64]):   # Enough for any marker
+                names.append(n)
+            n = seg.find(b"\n", n + 1)
+        if first:
+            return [(None, 0)] + [(None, n + 1) for n in names if namespaced(seg)]
+        ends = [n for n in names if n > 0]
+        if final:
+            return [(e, None) for e in ends if namespaced(seg[e + 1:])] + [(len(seg), None)]
+        out: List[Choice] = []
+        for e in ends:
+            out.append((e, e + 1))
+            if e != names[-1] and namespaced(seg[e + 1:]):
+                out.extend((e, n + 1) for n in names if n > e)
+        if not out and seg.count(b"\n") == 1 and not seg.startswith(b"\n"):
+            out.append((seg.index(b"\n"), seg.index(b"\n") + 1))   # Not followed by a RADOS object name
+        return out
+
+    def unary(choice: Choice) -> int:
+        """Bare RADOS objects come after a bucket's objects: one between them is unlikely."""
+        e, p = choice
+        return -4 if p is not None and p > (0 if e is None else e + 1) else 0
+
+    def score(prev_seg: bytes, prev: Choice, seg: bytes, choice: Choice) -> int:
+        """
+        How well a split fits: the RADOS object before it with this S3 object name,
+        the two names the same, no bare RADOS objects; and a RADOS object that fits
+        no name but holds another RADOS object name after a newline is unlikely.
+        """
+        key, rados_object = seg[:choice[0]], prev_seg[prev[1]:]
+        same = 2 if prev[0] is not None and prev_seg[:prev[0]] == key else 0
+        fits = fit(rados_object, key)
+        if not fits and any(marker_len(part) for part in rados_object.split(b"\n")[1:]):
+            fits = -1
+        return fits + same + unary(choice)
+
+    # A run of segments: ( segment, its choices, the best score of each, the choice before it )
+    Run = List[Tuple[bytes, List[Choice], List[int], List[int]]]
+
+    def decide(run: Run, end: int) -> Iterator[Tuple[str, bytes, Optional[bytes]]]:
+        """The records of a run, split the best way that ends with choice end of its last segment."""
+        path = [end]
+        for n in range(len(run) - 1, 0, -1):
+            path.append(run[n][3][path[-1]])
+        path.reverse()
+        for n in range(1, len(run)):
+            prev_seg, (pe, pp) = run[n - 1][0], run[n - 1][1][path[n - 1]]
+            seg, (e, _) = run[n][0], run[n][1][path[n]]
+            start = 0 if pe is None else pe + 1
+            if pp > start:
+                for name in split_names(prev_seg[start:pp - 1]):
+                    yield "bare", name, None
+            yield "object", prev_seg[pp:], seg[:e]
+
+    def best(run: Run) -> int:
+        scores = run[-1][2]
+        return scores.index(max(scores))
+
+    def cut(run: Run, end: int) -> Run:
+        """A new run, from the last segment of run with its choice end."""
+        seg, segment_choices = run[-1][0], run[-1][1]
+        return [(seg, [segment_choices[end]], [0], [0])]
+
+    def tail(run: Run, end: int) -> bytes:
+        """The text after the S3 object name of the last segment: the RADOS object."""
+        seg, (e, p) = run[-1][0], run[-1][1][end]
+        start = 0 if e is None else e + 1
+        return seg[start:] if p is None else seg[p:]
+
+    state, run, buf = "first", [], b""
     while True:
         chunk = stream.read(1 << 20)
         pieces = (buf + chunk).split(RADOSLIST_FS)
@@ -3432,41 +3548,65 @@ def iter_radoslist(stream, bucket_marker: str) -> Iterator[Tuple[str, bytes, Opt
             last = not chunk and n == len(pieces) - 1
             if state == "bucket":
                 if last:   # Ended without the object's name
-                    yield "malformed", pending + RADOSLIST_FS + piece, None
+                    end = best(run)
+                    yield from decide(run, end)
+                    yield "malformed", tail(run, end) + RADOSLIST_FS + piece, None
                     return
                 state = "key"
                 continue
-            if last:
-                if state == "first":   # No objects: only bare names, if any
+            if state == "first":
+                if last:   # No objects: only bare names, if any
                     rest = piece[:-1] if piece.endswith(b"\n") else piece
                     for name in split_names(rest) if rest else []:
                         yield "bare", name, None
                     return
+                segment_choices = choices(piece, True, False)
+                run = [(piece, segment_choices, [unary(c) for c in segment_choices], [0] * len(segment_choices))]
+                state = "bucket"
+                continue
+            if last:
                 if not piece.endswith(b"\n") or len(piece) < 2:
-                    yield "malformed", pending + RADOSLIST_FS + piece, None
+                    end = best(run)
+                    yield from decide(run, end)
+                    yield "malformed", tail(run, end) + RADOSLIST_FS + piece, None
                     return
                 piece = piece[:-1]
-                split = key_and_rest(piece, final=True)
-                key, rest = split if split else (piece, b"")
-                yield "object", pending, key
-                for name in split_names(rest) if rest else []:
+            segment_choices = choices(piece, False, last)
+            if not segment_choices:
+                end = best(run)
+                yield from decide(run, end)
+                yield "malformed", tail(run, end) + RADOSLIST_FS + piece, None
+                run, state = [(b"", [(None, 0)], [0], [0])], "bucket"
+                continue
+            prev_seg, prev_choices, prev_scores, _ = run[-1]
+            if len(segment_choices) == 1 and len(prev_choices) == 1 and len(run) == 1 and not last:
+                # The usual case: this segment and the one before split only one way
+                (pe, pp), = prev_choices
+                start = 0 if pe is None else pe + 1
+                if pp > start:
+                    for name in split_names(prev_seg[start:pp - 1]):
+                        yield "bare", name, None
+                yield "object", prev_seg[pp:], piece[:segment_choices[0][0]]
+                run, state = [(piece, segment_choices, [0], [0])], "bucket"
+                continue
+            scores, back = [], []
+            for choice in segment_choices:
+                options = [prev_scores[i] + score(prev_seg, prev, piece, choice) for i, prev in enumerate(prev_choices)]
+                back.append(options.index(max(options)))
+                scores.append(max(options))
+            run.append((piece, segment_choices, scores, back))
+            if last:
+                end = best(run)
+                yield from decide(run, end)
+                e = segment_choices[end][0]
+                for name in split_names(piece[e + 1:]) if e < len(piece) else []:
                     yield "bare", name, None
                 return
-            if state == "first":
-                names = split_names(piece)
-            else:
-                split = key_and_rest(piece)
-                if split is None:
-                    yield "malformed", pending + RADOSLIST_FS + piece, None
-                    state = "bucket"
-                    pending = b""
-                    continue
-                key, rest = split
-                yield "object", pending, key
-                names = split_names(rest)
-            for name in names[:-1]:
-                yield "bare", name, None
-            pending, state = names[-1], "bucket"
+            if len(segment_choices) == 1 or len(run) > 4096:   # The end of a run ( or a bound on its length )
+                end = 0 if len(segment_choices) == 1 else best(run)
+                yield from decide(run, end)
+                run = cut(run, end)
+            state = "bucket"
 
 
 def iter_json_array(stream) -> Iterator:
