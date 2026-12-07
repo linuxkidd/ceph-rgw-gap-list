@@ -7,6 +7,7 @@
 - Ceph RGW environment with proper access credentials (by default `client.admin`)
 - Python 3 with the Ceph `rados` bindings (e.g. `python3-rados`), and `radosgw-admin` in the `PATH`
 - Scripts (`rgw-gap-list`, and optionally `rgw-gap-verify-versioned.sh`) installed in `/usr/bin/`. **Note:** Ceph's `ceph-common` package ships an older shell script with the same path (`/usr/bin/rgw-gap-list`); installing this tool replaces it, and a `ceph-common` update or reinstall may silently restore the packaged script, so re-check `/usr/bin/rgw-gap-list` after Ceph package updates.
+- For `--per-shard`: `ceph-dencoder` in the `PATH` (packaged with Ceph, e.g. in `ceph-base` or `ceph-common`)
 - Systemd service manager
 
 ## Installing
@@ -98,6 +99,8 @@ The available options include (see `rgw-gap-list --help` or `man rgw-gap-list` f
 - `--source-search`: With `-x`, confirm repeated data, find sources and plan the repairs (dry run)
 - `--repair`: With `-x`, also repair them; while scanning, repair what `--check-repeat` finds (requires `--yes-i-really-really-mean-it`)
 - `--source-bucket BUCKET`: With `-x --repair` and a single `-b` bucket, also search this bucket for sources
+- `--per-shard [MIN_SHARDS]`: Scan buckets with at least MIN_SHARDS (default 97) index shards one index shard at a time, with other processes (see [Index shard scans](scanning.md#index-shard-scans---per-shard); needs `ceph-dencoder`)
+- `--shard-jobs N`: With `--per-shard`, index shards scanned at once by each process (default 4)
 - `-j`: JSON output for `-g`, `-r` and `-x`
 - `--promexport`: Print Prometheus metrics
 - `-d`: Remove all sync, results and leftover lock objects (refused while other processes are active)
@@ -105,7 +108,7 @@ The available options include (see `rgw-gap-list --help` or `man rgw-gap-list` f
 ### Exit status (see [Reports and verification](reports.md#exit-status))
 
 - **0**: the run completed: every bucket due was scanned (or skipped as recently scanned or being scanned elsewhere), and, with `-x` or `--repair`, every result was verified and every repeated data check and repair was made. Damage found is reported, not an error: use `-g` / `-x` or `--promexport` for it.
-- **1**: something failed. A bucket's scan failed (the run summary counts it, and `-r` shows why), a stored result could not be verified (`-x`), a repeated data check or repair failed (ERROR / FAILED, shown by `-g`), a `-l` / `-f` file can't be read, a pool named with `-p` or the sync pool doesn't exist, or the cluster can't be reached.
+- **1**: something failed. A bucket's scan or one of its index shard scans (`--per-shard`) failed (the run summary counts it, and `-r` shows why), a stored result could not be verified (`-x`), a repeated data check or repair failed (ERROR / FAILED, shown by `-g`), a `-l` / `-f` file can't be read, a pool named with `-p` or the sync pool doesn't exist, or the cluster can't be reached.
 - **2**: the command line is invalid (an unknown option, or options that can't be used together).
 
 `-n`/`--norandom` is no longer needed (buckets are processed in listing order) and is accepted but ignored, so existing configurations keep working.

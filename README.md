@@ -10,12 +10,12 @@ The `rgw-gap-list` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
-Current version: **6.2.2** (see the change log at the top of `usr/bin/rgw-gap-list`).
+Current version: **7.0** (see the change log at the top of `usr/bin/rgw-gap-list`).
 
 ## Contents
 
 1. [Installation and configuration](docs/installation.md): requirements, installing the files, the systemd timer, `/etc/default/rgw-gap-list` and every option
-2. [Scanning](docs/scanning.md): how a bucket is scanned, running many processes and hosts at once, and when each bucket is due
+2. [Scanning](docs/scanning.md): how a bucket is scanned, running many processes and hosts at once, index shard scans of huge buckets (`--per-shard`), and when each bucket is due
 3. [Gaps (missing RADOS objects)](docs/gaps.md): what a gap is, what is not recorded as one, and what to do about one
 4. [Repeated data: detection](docs/repeated-data.md): the CopyObject bug, the affected Ceph releases, and `--check-repeat`
 5. [Repeated data: source search and repair](docs/repeated-data-repair.md): confirming damage, finding an intact source, and repairing at the RADOS level

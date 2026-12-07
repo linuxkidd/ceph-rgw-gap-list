@@ -1,4 +1,4 @@
-.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 6.2.2" "User Commands"
+.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 7.0" "User Commands"
 .SH NAME
 rgw-gap-list \- Ceph RGW bucket gap detection and consistency checking tool
 .SH SYNOPSIS
@@ -93,6 +93,12 @@ With \fB\-x \-\-repair\fR and a single bucket in \fB\-b\fR: also search this buc
 .TP
 \fB\-\-yes\-i\-really\-really\-mean\-it\fR
 Confirm \fB\-\-repair\fR while scanning: repeated data is repaired without review.
+.TP
+\fB\-\-per\-shard\fR [\fIMIN_SHARDS\fR]
+Scan buckets with at least \fIMIN_SHARDS\fR (default 97) bucket index shards one index shard at a time, instead of with \fBbucket radoslist\fR, with any other processes scanning the bucket (see INDEX SHARD SCANS). Needs \fBceph\-dencoder\fR.
+.TP
+\fB\-\-shard\-jobs\fR \fIN\fR
+With \fB\-\-per\-shard\fR: index shards scanned at once by this process. Default 4.
 .SH REPEATED DATA
 On some Ceph versions an S3 CopyObject writes a damaged copy: from \fBrgw_get_obj_max_req_size\fR bytes on (the period, 4 MiB by default), the data of its head RADOS object repeats its first period bytes over and over, while it keeps the source's size and ETag. It was reported (issue #16) on a cluster running 20.2.1 with \fBrgw_max_chunk_size\fR 16M and \fBrgw_get_obj_max_req_size\fR 4M; upstream 20.2.1 does not have the bug, so that is likely a build carrying the backport.
 .PP
@@ -125,10 +131,16 @@ The gap scan and the repeated data check are scheduled on their own. A bucket's 
 A check made alone keeps the other check's stored results: a repeated data check keeps the stored gaps, and a gap scan keeps the stored repeated data and its checks. A failed repeated data check is recorded (\fB\-r\fR shows it) and is due again on the next run. Sync state written by earlier versions is upgraded in place without a scan: a bucket last scanned with \fB\-\-check\-repeat\fR counts as checked when that scan ended, any other as never checked.
 .PP
 Each scan run ends with a summary of the buckets it scanned (by the checks made) and skipped (recently scanned, or being scanned by another process).
+.SH INDEX SHARD SCANS
+With \fB\-\-per\-shard\fR, a bucket with at least \fIMIN_SHARDS\fR index shards is scanned one index shard at a time, by \fB\-\-shard\-jobs\fR threads in each process and by every process that reaches it, so one huge bucket is not limited to one \fBbucket radoslist\fR stream. Smaller buckets are still scanned with \fBbucket radoslist\fR.
+.PP
+An index shard's RADOS objects are listed as \fBbucket radoslist\fR lists them: its entries (\fBradosgw\-admin bi list \-\-shard\-id\fR), each head's manifest (decoded by \fBceph\-dencoder\fR), every version and its OLH, and the parts of incomplete multipart uploads, listed under \fI<upload prefix>.<part number>\fR. DLO / SLO segments are not followed into other buckets, and an object whose head can't be read fails its index shard rather than being left out. \fB\-i\fR limits the stats in flight across all of a process's index shards.
+.PP
+Index shard scans hold \fIlock.<bucket>\fR shared, so they never run alongside a \fBbucket radoslist\fR scan of the bucket. The run is kept in \fIshard\-state.<bucket>\fR, and each index shard is claimed with its own lock, \fIlock\-shard.<bucket>:<shard>\fR. Whoever finds every index shard done records the bucket's totals. If only failed index shards are left, the bucket is marked FAILED and the next scan rescans only those. A new run starts after the maximum age (\fB\-a\fR), or when the bucket's index shard count, its marker or the \fB\-m\fR prefix changes. Gaps are stored per index shard (\fIresults.<bucket>:<run>/<shard>.<n>\fR) and read by \fB\-g\fR, \fB\-x\fR, \fB\-r\fR and \fB\-\-promexport\fR as any other bucket's; \fB\-r\fR shows a run's progress.
 .SH MULTI-PROCESS OPERATION
 Any number of instances may run at once, on one or several hosts, as long as they use the same sync pool and namespace. Coordination happens through objects in the sync namespace:
 .IP \(bu 2
-Each bucket is claimed with an exclusive RADOS lock (\fIlock.<bucket>\fR) before it is scanned, so a bucket is never scanned by two processes. Locks are renewed every 10 seconds and expire after 120 seconds if their holder dies.
+Each bucket is claimed with an exclusive RADOS lock (\fIlock.<bucket>\fR) before it is scanned, so a bucket is never scanned by two processes. Locks are renewed every 10 seconds and expire after 120 seconds if their holder dies. With \fB\-\-per\-shard\fR, processes share a large bucket instead, one index shard each (see INDEX SHARD SCANS).
 .IP \(bu 2
 Creating, resizing and deleting the sync objects is serialized by a startup lock (\fIsync-init\fR), so instances started at the same moment do not race.
 .IP \(bu 2
@@ -141,7 +153,7 @@ When scanning all buckets, the bucket list is streamed from \fBradosgw\-admin bu
 The run completed. Damage found is reported (\fB\-g\fR, \fB\-x\fR, \fB\-\-promexport\fR), not an error.
 .TP
 .B 1
-A bucket's scan failed, a stored result could not be verified (\fB\-x\fR), a repeated data check or repair failed, a \fB\-l\fR / \fB\-f\fR file can't be read, a pool named with \fB\-p\fR or the sync pool doesn't exist, or the cluster can't be reached.
+A bucket's scan or one of its index shard scans (\fB\-\-per\-shard\fR) failed, a stored result could not be verified (\fB\-x\fR), a repeated data check or repair failed, a \fB\-l\fR / \fB\-f\fR file can't be read, a pool named with \fB\-p\fR or the sync pool doesn't exist, or the cluster can't be reached.
 .TP
 .B 2
 The command line is invalid (an unknown option, or options that can't be used together).

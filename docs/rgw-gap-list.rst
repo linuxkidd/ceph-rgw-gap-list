@@ -195,6 +195,17 @@ Options
 
    Confirm --repair while scanning: repeated data is repaired without review.
 
+.. option:: --per-shard [MIN_SHARDS]
+
+   Scan buckets with at least MIN_SHARDS ( default 97 ) bucket index shards
+   one index shard at a time, instead of with ``bucket radoslist``, with any
+   other processes scanning the bucket ( see `Index shard scans`_ ).  Needs
+   ``ceph-dencoder``.
+
+.. option:: --shard-jobs N
+
+   With --per-shard: index shards scanned at once by this process.  Default 4.
+
 Repeated data
 =============
 
@@ -280,7 +291,8 @@ which checks and repairs it while the scan moves on; the process waits for it
 at the end.  A process stopped by a signal leaves the queued buckets
 unchecked: run ``-x --repair`` for them.
 
-When buckets are checked
+Index shard scans
+==========When buckets are checked
 ========================
 
 The gap scan and the repeated data check are scheduled on their own.  A
@@ -312,7 +324,8 @@ objects in the sync namespace:
 - Each bucket is claimed with an exclusive RADOS lock (``lock.<bucket>``)
   before it is scanned, so a bucket is never scanned by two processes. Locks
   are renewed every 10 seconds and expire after 120 seconds if their holder
-  dies.
+  dies.  With --per-shard, processes share a large bucket instead, one index
+  shard each ( see `Index shard scans`_ ).
 - Creating, resizing and deleting the sync objects is serialized by a startup
   lock (``sync-init``), so instances started at the same moment do not race.
 - Every 10 seconds while scanning, each process refreshes its status (used by
@@ -332,10 +345,10 @@ Exit status
    ``--promexport``), not an error.
 
 1
-   A bucket's scan failed, a stored result could not be verified (``-x``), a
-   repeated data check or repair failed, a ``-l`` / ``-f`` file can't be
-   read, a pool named with ``-p`` or the sync pool doesn't exist, or the
-   cluster can't be reached.
+   A bucket's scan or one of its index shard scans (``--per-shard``) failed,
+   a stored result could not be verified (``-x``), a repeated data check or
+   repair failed, a ``-l`` / ``-f`` file can't be read, a pool named with
+   ``-p`` or the sync pool doesn't exist, or the cluster can't be reached.
 
 2
    The command line is invalid (an unknown option, or options that can't be
