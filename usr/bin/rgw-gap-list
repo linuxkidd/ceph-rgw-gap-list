@@ -2,7 +2,7 @@
 
 """
 By: Michael J. Kidd (linuxkidd)
-Last Revision: 2026-12-04
+Last Revision: 2026-12-07
 Version: 7.0
 
 ## Major version change log
@@ -26,7 +26,51 @@ v7.0: Index shard scans: '--per-shard [MIN_SHARDS]' scans buckets with at
         the bucket's index shard count, marker or '-m' prefix changes
       - '-r' shows a run's progress ( shards done / scanning / failed ), and
         the running processes' index shards
-      - The gap scan and the repeated data check are scheduled on their own
+      - The per-shard scan's 'bi list --shard-id' asks for every entry ( see
+        v6.2 ), and a shard listing that returns that many is an error
+      - Exit status 1 ( see v6.2 ) also when an index shard this process
+        scanned failed, even if another process finishes the bucket
+      - Includes 6.1, 6.2, 6.2.1 and 6.2.2
+v6.2.2: More object names that 'bucket radoslist' output was split wrongly
+        for ( see v6.2 ): a name starting with a newline failed the bucket's
+        scan, and a name holding a newline followed by the bucket's marker
+        ( '<marker>_' ) was split into two RADOS object names, a false gap.
+        Neither was checked for repeated data, so neither was repaired.  Where
+        a record can be split more than one way, the splits of the records
+        around it are now chosen together, the way their names fit their
+        RADOS objects best: a head is named for its S3 object, and an S3
+        object's RADOS objects are listed together ( 20.2.1 lists the tails of
+        some objects before their head )
+v6.2.1: '-g' and '-x' text output escapes a carriage return or newline in a
+        name as '\\r' / '\\n', so each entry stays on one line ( '-j' output
+        is unchanged: JSON escapes them already ).
+v6.2: Fixes from testing 6.1:
+      - The source search of '--source-search' / '--repair' listed only the
+        first 1000 index entries: 'radosgw-admin bi list' stops at
+        '--max-entries' ( default 1000 ) in Ceph releases where it limits the
+        whole listing ( Ceph main; some downstream builds ), so a source
+        further on was reported NOT FOUND.  Every 'bi list' now asks for all
+        entries ( the most it takes is 2^31 - 1, so a bucket's index is listed
+        one index shard at a time ), and a listing that returns that many is
+        an error ( possibly incomplete ), not a source NOT FOUND
+      - Object names holding 'þ' ( the field separator ), a newline or a
+        carriage return were split wrongly from 'bucket radoslist': false
+        gaps, a failed scan, and their repeated data missed.  The separator is
+        now a 0xff byte ( never in UTF-8 ), the output is read as bytes, and a
+        newline ends a name only where the next RADOS object name begins.
+        Parts of incomplete multipart uploads, which 'bucket radoslist' lists
+        without a name, are skipped instead of failing the scan
+      - A source that is an intact null version was checked with the current
+        version's layout ( 'object stat' without a version follows the OLH ),
+        so it was not found when the two layouts differ.  'object stat' now
+        names the version whose head is read ( '--object-version=null' for a
+        plain head )
+      - Exit status 1, not 0, when a bucket's scan failed, a stored result
+        could not be verified ( -x ), a repeated data check or repair failed,
+        a -l / -f file can't be read, a pool named with -p doesn't exist ( a
+        missing default pool is still skipped with a warning ), or the cluster
+        can't be reached.  An invalid command line still exits 2
+v6.1: The gap scan and the repeated data check are scheduled on their own
         ( issue #20: '--check-repeat' skipped buckets gap scanned within the
         maximum age, so it checked nothing ).  A bucket's sync state records
         when it was last checked for repeated data ( repeat_scan_time ), and
@@ -191,7 +235,8 @@ Usage can be had by passing '--help' to the script.
   rgw_get_obj_max_req_size bytes ( see v6.0 ) are listed by '-g' / '-x' as
   "s3://<bucket>/<object> REPEATED DATA <head> <size> period <period>";
   confirm them, find an intact source and plan their repair with
-  '-x --source-search', and repair them with '-x --repair' ( see the README ).
+  '-x --source-search', and repair them with '-x --repair' ( see
+  docs/repeated-data-repair.md ).
 - A bucket whose scan could not be completed reliably ( radosgw-admin failure,
   persistent RADOS stat errors ) is reported as FAILED by '-r' and is rescanned
   on the next run.
@@ -241,6 +286,37 @@ logger = logging.getLogger('rgw-gap-list')
 
 DEFAULT_POOLS = 'default.rgw.buckets.data default.rgw.buckets.non-ec'
 
+# 'radosgw-admin bi list' stops after --max-entries entries ( default 1000 ) in
+# Ceph releases with the change that made it a limit on the whole listing ( Ceph
+# main; some downstream builds ), and earlier ones use it as each call's page
+# size ( capped at 1000 by the OSD ).  Every listing passes the largest value it
+# takes ( an int ), so it is the whole index ( or shard ) either way, unless that
+# has more entries: a bucket's index is listed one shard at a time, and a listing
+# that returns BI_LIST_LIMIT entries is taken as cut short.
+BI_LIST_LIMIT = 2147483647
+
+
+def text_line(line: str) -> str:
+    """
+    A line of '-g' / '-x' text output with each carriage return or newline ( in
+    an object name ) escaped as '\\r' / '\\n', so every entry is one line.
+    """
+    return line.replace("\r", "\\r").replace("\n", "\\n")
+
+
+def bi_list_max_entries() -> str:
+    """The --max-entries argument of every 'bi list'."""
+    return f"--max-entries={BI_LIST_LIMIT}"
+
+# 'bucket radoslist --rgw-obj-fs=<fs>' prints '<RADOS object><fs><bucket><fs><S3 object>\n'
+# per RADOS object, and each part of an incomplete multipart upload as a bare
+# '<RADOS object>\n' ( after the bucket's objects ).  Both names can hold any
+# character of the S3 object's name, so the separator is a byte that UTF-8 never
+# uses, and a record is not a line: a newline ends a name only where the next
+# RADOS object name, which starts with a bucket marker, begins.
+RADOSLIST_FS = b"\xff"
+MARKER_RE = re.compile(rb"[0-9A-Za-z-]+\.[0-9]+\.[0-9]+_")
+
 # RGW bucket names, including legacy names created before strict S3 naming
 # (uppercase letters and underscores, up to 255 characters), with an optional
 # "tenant/" prefix.  Names that don't fit are reported, not silently dropped.
@@ -276,8 +352,10 @@ class CephClusterConnection:
                  client_keyring: str = None,
                  pool_names: List = None,
                  sync_pool: str = None,
-                 namespace: str = None) -> None:
+                 namespace: str = None,
+                 pools_required: bool = False) -> None:
         self.ceph_conf = ceph_conf
+        self.pools_required = pools_required   # Pools named with -p: a missing one is fatal
         self.cluster = None
         self.client_name = client_name
         self.client_keyring = client_keyring
@@ -367,9 +445,9 @@ class CephClusterConnection:
             self.cluster.connect()
             logger.info("Successfully connected to the Ceph cluster.")
         except rados.Error as e:
-            logger.critical("Failed to connect to the Ceph cluster: %s", e)
+            logger.critical("Failed to connect to the Ceph cluster: %s.  Exiting.", e)
             self.__exit__(None, None, None)
-            raise RuntimeError(f'Failed to connect to the Ceph cluster: {e}') from e
+            sys.exit(1)
 
         logger.info("Opening ioctl for sync pool %s", self.sync_pool)
         try:
@@ -387,6 +465,11 @@ class CephClusterConnection:
             try:
                 self.pool_ioctl.append(self.cluster.open_ioctx(pool_name))
             except rados.ObjectNotFound:
+                if self.pools_required:
+                    # Objects stored in it would be reported as missing
+                    logger.critical("Data pool %s ( -p ) not present.  Exiting.", pool_name)
+                    self.__exit__(None, None, None)
+                    sys.exit(1)
                 logger.error("Pool %s not present, skipping.", pool_name)
             else:
                 self.loc_ioctl.append(self.cluster.open_ioctx(pool_name))
@@ -902,9 +985,8 @@ class CephGapScanner:
     MYPID = os.getpid()
     MYHOST = os.uname().nodename
 
-    FIELD_SEPARATOR = "\xfe"
     BUCKET_LIST_COMMAND = ["radosgw-admin", "bucket", "list"]
-    BUCKET_RADOSLIST_COMMAND = ['radosgw-admin', 'bucket', 'radoslist', f'--rgw-obj-fs={FIELD_SEPARATOR}']
+    BUCKET_RADOSLIST_COMMAND = ['radosgw-admin', 'bucket', 'radoslist', b'--rgw-obj-fs=' + RADOSLIST_FS]
     BUCKET_STATS_COMMAND = ['radosgw-admin', 'bucket', 'stats']
     RESULTS_OBJECT_NAME = "results"
     SYNC_OBJECT_NAME = "sync"
@@ -941,6 +1023,9 @@ class CephGapScanner:
         self.repeat_checker: Optional["RepeatChecker"] = None   # Set by --check-repeat
         self.bucket_stat_errors = 0
         self.suspect_gaps: List[Tuple[str, str]] = []   # See check_aio_result
+        self.do_gaps = True               # This bucket's scan records gaps ( see bucket_scan_plan )
+        self.do_repeat = True             # ... and, with --check-repeat, checks for repeated data
+        self.run_counts: Dict[str, int] = defaultdict(int)   # What became of each bucket, for the run summary
         self.ceph = localceph
         self.gap_header_data = None
         self.json = False
@@ -1665,7 +1750,7 @@ class CephGapScanner:
     def upgrade_bucket_meta(self, meta: Dict) -> bool:
         """
         Bring a bucket's sync state up to META_VERSION ( in place ); True if it changed.
-        Before 7.0 a scan's end_time was also its repeated data check's, if it made
+        Before 6.1 a scan's end_time was also its repeated data check's, if it made
         one ( it then stored repeat_period ).
         """
         if not meta or meta.get("meta_version", 1) >= self.META_VERSION:
@@ -2189,17 +2274,17 @@ class CephGapScanner:
             for bucket_name, bucket_data in gap_results.items():
                 for object_name, object_data in bucket_data.items():
                     for rados_object in object_data['missing_rados_objects']:
-                        print(f"s3://{bucket_name}/{object_name} {missing_text} {rados_object}")
+                        print(text_line(f"s3://{bucket_name}/{object_name} {missing_text} {rados_object}"))
                         missing_count += 1
                     repeated = object_data.get("repeated_data")
                     if repeated:
-                        print(f"s3://{bucket_name}/{object_name} {repeat_text} {repeated['rados_object']} "
-                              f"{repeated['size']} period {repeated['period']}")
+                        print(text_line(f"s3://{bucket_name}/{object_name} {repeat_text} {repeated['rados_object']} "
+                                        f"{repeated['size']} period {repeated['period']}"))
                         if repeated.get("check"):
-                            print(check_line(repeated["check"]))
+                            print(text_line(check_line(repeated["check"])))
             for rec in repaired:
-                print(f"s3://{rec['bucket']}/{rec['key']} REPAIRED REPEATED DATA {rec['head_object']}")
-                print(check_line(rec))
+                print(text_line(f"s3://{rec['bucket']}/{rec['key']} REPAIRED REPEATED DATA {rec['head_object']}"))
+                print(text_line(check_line(rec)))
 
         if not self.json:
             verified="Verified " if verify else ""
@@ -2217,6 +2302,8 @@ class CephGapScanner:
                       ("  ( dry run: add --repair to write )" if dry_run else ""))
             if verify_errors:
                 print(f"WARNING: {verify_errors} rados object(s) could not be verified and are still listed.")
+        self.run_counts["verify errors"] += verify_errors
+        self.count_check_errors(checks)
 
         if len(running_hosts) and not self.json:
             print("WARNING: There are active gap list processes, results may be incomplete.")
@@ -2814,6 +2901,7 @@ class CephGapScanner:
                 self.finish_shard_run(bucket_name, run)
         except Exception as e:  # pylint: disable=broad-exception-caught  # keep scanning other buckets
             logger.error("Index shard scan of %s failed: %s", bucket_name, e)
+            self.run_counts["failed"] += 1
         finally:
             self.do_gaps = self.do_repeat = True
             self.release_bucket_lock(bucket_name)
@@ -2999,6 +3087,7 @@ class CephGapScanner:
         if errors:
             worker.state["error"] = "; ".join(errors)
             logger.error("Scan of index shard %i of %s failed: %s", shard, bucket_name, worker.state["error"])
+            self.run_counts["failed index shards"] += 1   # Even if another process finishes the bucket ( see exit_status )
         if self.run_is_current(bucket_name, run_id):
             self.write_shard_state(bucket_name, run_id, shard, worker.state)
             worker.queue_repairs(bucket_name)
@@ -3098,9 +3187,16 @@ class CephGapScanner:
                 f"{sum(skipped.values())} skipped{detail(skipped)}")
         if counts.get("failed"):
             line += f", {counts['failed']} failed"
+        if counts.get("failed index shards"):
+            line += f", {counts['failed index shards']} index shard(s) failed"
         if counts.get("metadata upgraded"):
             line += f", {counts['metadata upgraded']} bucket sync state(s) upgraded"
         logger.critical(line)
+
+    def report_repairs(self) -> None:
+        """After the scan's repairs ( --repair ) are done: log any that failed."""
+        if self.run_counts.get("check errors"):
+            logger.critical("%i repeated data check(s) or repair(s) failed: see '-g'", self.run_counts["check errors"])
 
     @staticmethod
     def split_object_key(object_name: str) -> Tuple[str, Optional[str]]:
@@ -3215,7 +3311,8 @@ class CephGapScanner:
     @staticmethod
     def index_entries(bucket_name: str, index_name: str) -> Optional[List[Dict]]:
         """The bucket index entries of an object ( 'bi list --object' ), or None on error."""
-        proc = subprocess.run(["radosgw-admin", "bi", "list", f"--bucket={bucket_name}", f"--object={index_name}"],
+        proc = subprocess.run(["radosgw-admin", "bi", "list", f"--bucket={bucket_name}", f"--object={index_name}",
+                               bi_list_max_entries()],
                               capture_output=True, check=False)
         if proc.returncode != 0:
             logger.warning("'bi list' of s3://%s/%s exited with code %i", bucket_name, index_name, proc.returncode)
@@ -3223,10 +3320,15 @@ class CephGapScanner:
         try:
             # The 'idx' of instance and OLH entries holds raw bytes ( e.g. 0x80 ), which
             # are not UTF-8; only the entries' names and instances are used.
-            return json.loads(proc.stdout.decode("utf-8", "surrogateescape"))
+            entries = json.loads(proc.stdout.decode("utf-8", "surrogateescape"))
         except json.JSONDecodeError as e:
             logger.warning("'bi list' of s3://%s/%s output is not valid JSON: %s", bucket_name, index_name, e)
             return None
+        if isinstance(entries, list) and len(entries) >= BI_LIST_LIMIT:
+            logger.warning("'bi list' of s3://%s/%s stopped at its limit of %i entries", bucket_name, index_name,
+                           BI_LIST_LIMIT)
+            return None
+        return entries
 
     def false_gaps(self, bucket_name: str, suspects: List[Tuple[str, str]]) -> Dict[Tuple[str, str], str]:
         """
@@ -3313,9 +3415,12 @@ class CephGapScanner:
                 return
             bucket_name, items = item
             try:
-                self.store_checks(bucket_name, self.repairer.process(items))
+                records = self.repairer.process(items)
+                self.store_checks(bucket_name, records)
+                self.count_check_errors(records)
             except Exception as e:  # pylint: disable=broad-exception-caught  # keep checking other buckets
                 logger.error("Repeated data checks for %s failed: %s", bucket_name, e)
+                self.run_counts["check errors"] += len(items)
 
     def finish_repairs(self) -> None:
         """Wait for the repair thread to check every queued bucket, then stop it."""
@@ -3328,6 +3433,22 @@ class CephGapScanner:
         self.repair_thread.join()
         self.repair_thread = None
         self.repair_queue = None
+
+    def count_check_errors(self, records: List[Dict]) -> None:
+        """Count the repeated data checks that could not be made, and repairs that failed ( see exit_status )."""
+        self.run_counts["check errors"] += sum(
+            1 for rec in records if rec["status"] == "ERROR" or rec.get("source", {}).get("status") == "ERROR"
+            or rec.get("repair", {}).get("status") == "FAILED")
+
+    def exit_status(self) -> int:
+        """
+        The process's exit status: 1 if a bucket's scan or an index shard's scan
+        failed, a stored result could not be verified ( -x ), or a repeated data check
+        or repair failed; else 0.
+        """
+        counts = self.run_counts
+        return 1 if counts.get("failed") or counts.get("failed index shards") or counts.get("verify errors") \
+            or counts.get("check errors") else 0
 
     def store_checks(self, bucket_name: str, records: List[Dict]) -> None:
         """
@@ -3634,25 +3755,40 @@ class CephGapScanner:
         self.touch_sync_state(bucket_name, 0, 0)
 
         malformed_lines = 0
+        bare_objects = 0
+        bucket_marker = bucket_stats.get('marker', '')
 
         def radoslist_items(stdout) -> Iterator[Tuple[str, str, Optional[bool], Optional[str], bool]]:
-            nonlocal malformed_lines
-            for brl_line in io.TextIOWrapper(stdout, encoding="utf-8"):
-                # Only strip the line ending: whitespace can be part of the object name.
-                object_data = brl_line.rstrip("\r\n").split(self.FIELD_SEPARATOR)
-                if len(object_data) < 3 or not object_data[0]:
+            nonlocal malformed_lines, bare_objects
+            for kind, raw_object, raw_key in iter_radoslist(stdout, bucket_marker):
+                if kind == "bare":
+                    # A part of an incomplete multipart upload: not an S3 object
+                    bare_objects += 1
+                    logger.debug("'bucket radoslist' listed %r without an object name: not checked", raw_object)
+                    continue
+                object_data = None
+                if kind == "object" and raw_object and raw_key:
+                    try:
+                        object_data = (raw_object.decode("utf-8"), raw_key.decode("utf-8"))
+                    except UnicodeDecodeError:
+                        pass
+                if object_data is None:
                     malformed_lines += 1
-                    logger.warning("Unexpected 'bucket radoslist' line for %s: %r", bucket_name, brl_line)
+                    logger.warning("Unexpected 'bucket radoslist' output for %s: %r", bucket_name,
+                                   raw_object if raw_key is None else raw_object + RADOSLIST_FS + raw_key)
                     continue
-                if self.match and not object_data[2].startswith(self.match):
+                if self.match and not object_data[1].startswith(self.match):
                     continue
-                yield object_data[0], object_data[2], None, None, True
+                yield object_data[0], object_data[1], None, None, True
 
         progress = ScanProgress(bucket_name, start=start_time)
         with subprocess.Popen(self.BUCKET_RADOSLIST_COMMAND + [f"--bucket={bucket_name}"], bufsize=1048576, shell=False, \
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as brl:
-            bucket_rados_obj_count = self.check_rados_objects(bucket_name, bucket_stats.get('marker', ''),
+            bucket_rados_obj_count = self.check_rados_objects(bucket_name, bucket_marker,
                                                               radoslist_items(brl.stdout), progress)
+        if bare_objects:
+            logger.info("Bucket %s: %i RADOS object(s) of incomplete multipart uploads listed without a name: "
+                        "not checked", bucket_name, bare_objects)
 
         # Gaps found so far are real, so keep them even if the scan failed.
         self.write_result_object(bucket_name, final = True)
@@ -4308,14 +4444,17 @@ class IndexShardLister:
     def list_entries(self, out: queue.Queue, pool, tmpdir: str) -> None:
         """Stream the shard's index entries and process them a batch at a time."""
         with tempfile.TemporaryFile() as err, \
-                subprocess.Popen(self.BI_LIST_COMMAND + [f"--bucket={self.bucket}", f"--shard-id={self.shard}"],
+                subprocess.Popen(self.BI_LIST_COMMAND + [f"--bucket={self.bucket}", f"--shard-id={self.shard}",
+                                                         bi_list_max_entries()],
                                  bufsize=1048576, shell=False, stdout=subprocess.PIPE, stderr=err) as proc:
             reader = io.TextIOWrapper(proc.stdout, encoding="utf-8", errors="surrogateescape")
             batch: List[Dict] = []
+            count = 0
             try:
                 for entry in iter_json_array(reader):
                     if self.stopped():
                         break
+                    count += 1
                     batch.append(entry)
                     if len(batch) >= self.BATCH:
                         self.put(out, self.process(batch, pool, tmpdir))
@@ -4324,6 +4463,9 @@ class IndexShardLister:
                     self.put(out, self.process(batch, pool, tmpdir))
             except ValueError as e:
                 self.error(f"'bi list' output is not valid JSON: {e}")
+            if count >= BI_LIST_LIMIT:
+                # The listing may have been cut short ( see BI_LIST_LIMIT )
+                self.error(f"'bi list' stopped at its limit of {BI_LIST_LIMIT} entries: the listing may be incomplete")
             if self.stopped():
                 proc.kill()
             rc = proc.wait()
@@ -4507,6 +4649,225 @@ def parse_size(text: str) -> int:
     if value <= 0:
         raise argparse.ArgumentTypeError(f"invalid size {text!r}: must be more than 0")
     return value
+
+
+
+def iter_radoslist(stream, bucket_marker: str) -> Iterator[Tuple[str, bytes, Optional[bytes]]]:
+    """
+    Parse 'bucket radoslist' output ( see RADOSLIST_FS ), read from a binary stream.
+
+    Between two separators is '<S3 object>\\n<next RADOS object>', and either name
+    may hold newlines, even ones followed by a bucket marker, so such a segment can
+    often be split more than one way.  The splits of a run of such segments are
+    chosen together, the way that fits best ( see fit ): a head is named for its S3
+    object, and the RADOS objects of one S3 object are listed together ( its tails
+    before or after its head ).  A segment that splits only one way ends the run,
+    so with ordinary names each record is parsed as soon as it is read.
+
+    Yields:
+        ( "object", RADOS object, S3 object ), ( "bare", RADOS object, None ) for a
+        RADOS object listed without a name, or ( "malformed", output, None )
+    """
+    marker = bucket_marker.encode("utf-8", "surrogateescape") + b"_" if bucket_marker else None
+
+    def marker_len(data: bytes) -> int:
+        """The length of the bucket marker and '_' data starts with, or 0."""
+        if marker and data.startswith(marker):
+            return len(marker)
+        match = MARKER_RE.match(data)
+        return match.end() if match else 0
+
+    def namespaced(data: bytes) -> bool:
+        """Whether data starts with a RADOS object name in a namespace ( '<marker>__' )."""
+        start = marker_len(data)
+        return start > 0 and data[start:start + 1] == b"_"
+
+    def split_names(data: bytes) -> List[bytes]:
+        """
+        Newline separated bare RADOS object names, which may hold newlines themselves:
+        they are the parts of incomplete multipart uploads, so in a namespace
+        ( '<marker>__multipart_', '<marker>__shadow_' ).
+        """
+        names: List[bytes] = []
+        for part in data.split(b"\n"):
+            if names and not namespaced(part):
+                names[-1] += b"\n" + part
+            else:
+                names.append(part)
+        return names
+
+    def fit(rados_object: bytes, key: bytes) -> int:
+        """
+        How well an S3 object name fits a RADOS object listed with it: 3 for its head
+        ( see CephGapScanner.is_head_object ), 1 for a multipart part or tail named
+        for it, else 0.
+        """
+        start = marker_len(rados_object)
+        if not start:
+            return 0
+        oid = rados_object[start:]
+        name, instance = key, None
+        if key.endswith(b"]") and b"[" in key:
+            name, instance = key[:-1].rsplit(b"[", 1)
+        def plain(s3_name: bytes) -> bytes:
+            return b"_" + s3_name if s3_name.startswith(b"_") else s3_name
+        if oid == plain(key) or (instance and oid == (plain(name) if instance == b"null"
+                                                       else b"_:" + instance + b"_" + name)):
+            return 3
+        if oid.startswith(b"_multipart_" + name + b".") or oid.startswith(b"_shadow_" + name + b"."):
+            return 1
+        return 0
+
+    Choice = Tuple[Optional[int], Optional[int]]
+
+    def choices(seg: bytes, first: bool, final: bool) -> List[Choice]:
+        """
+        The ways to split a segment: ( end of the S3 object name, start of the next
+        RADOS object ), in order of preference.  None for no name ( the first
+        segment ) or no RADOS object ( the last ); RADOS objects listed bare may come
+        between them.
+        """
+        names: List[int] = []
+        n = seg.find(b"\n")
+        while n >= 0:
+            if marker_len(seg[n + 1:n + 1 + len(marker or b"") + 64]):   # Enough for any marker
+                names.append(n)
+            n = seg.find(b"\n", n + 1)
+        if first:
+            return [(None, 0)] + [(None, n + 1) for n in names if namespaced(seg)]
+        ends = [n for n in names if n > 0]
+        if final:
+            return [(e, None) for e in ends if namespaced(seg[e + 1:])] + [(len(seg), None)]
+        out: List[Choice] = []
+        for e in ends:
+            out.append((e, e + 1))
+            if e != names[-1] and namespaced(seg[e + 1:]):
+                out.extend((e, n + 1) for n in names if n > e)
+        if not out and seg.count(b"\n") == 1 and not seg.startswith(b"\n"):
+            out.append((seg.index(b"\n"), seg.index(b"\n") + 1))   # Not followed by a RADOS object name
+        return out
+
+    def unary(choice: Choice) -> int:
+        """Bare RADOS objects come after a bucket's objects: one between them is unlikely."""
+        e, p = choice
+        return -4 if p is not None and p > (0 if e is None else e + 1) else 0
+
+    def score(prev_seg: bytes, prev: Choice, seg: bytes, choice: Choice) -> int:
+        """
+        How well a split fits: the RADOS object before it with this S3 object name,
+        the two names the same, no bare RADOS objects; and a RADOS object that fits
+        no name but holds another RADOS object name after a newline is unlikely.
+        """
+        key, rados_object = seg[:choice[0]], prev_seg[prev[1]:]
+        same = 2 if prev[0] is not None and prev_seg[:prev[0]] == key else 0
+        fits = fit(rados_object, key)
+        if not fits and any(marker_len(part) for part in rados_object.split(b"\n")[1:]):
+            fits = -1
+        return fits + same + unary(choice)
+
+    # A run of segments: ( segment, its choices, the best score of each, the choice before it )
+    Run = List[Tuple[bytes, List[Choice], List[int], List[int]]]
+
+    def decide(run: Run, end: int) -> Iterator[Tuple[str, bytes, Optional[bytes]]]:
+        """The records of a run, split the best way that ends with choice end of its last segment."""
+        path = [end]
+        for n in range(len(run) - 1, 0, -1):
+            path.append(run[n][3][path[-1]])
+        path.reverse()
+        for n in range(1, len(run)):
+            prev_seg, (pe, pp) = run[n - 1][0], run[n - 1][1][path[n - 1]]
+            seg, (e, _) = run[n][0], run[n][1][path[n]]
+            start = 0 if pe is None else pe + 1
+            if pp > start:
+                for name in split_names(prev_seg[start:pp - 1]):
+                    yield "bare", name, None
+            yield "object", prev_seg[pp:], seg[:e]
+
+    def best(run: Run) -> int:
+        scores = run[-1][2]
+        return scores.index(max(scores))
+
+    def cut(run: Run, end: int) -> Run:
+        """A new run, from the last segment of run with its choice end."""
+        seg, segment_choices = run[-1][0], run[-1][1]
+        return [(seg, [segment_choices[end]], [0], [0])]
+
+    def tail(run: Run, end: int) -> bytes:
+        """The text after the S3 object name of the last segment: the RADOS object."""
+        seg, (e, p) = run[-1][0], run[-1][1][end]
+        start = 0 if e is None else e + 1
+        return seg[start:] if p is None else seg[p:]
+
+    state, run, buf = "first", [], b""
+    while True:
+        chunk = stream.read(1 << 20)
+        pieces = (buf + chunk).split(RADOSLIST_FS)
+        buf = pieces.pop()
+        if not chunk:
+            pieces.append(buf)
+        for n, piece in enumerate(pieces):
+            last = not chunk and n == len(pieces) - 1
+            if state == "bucket":
+                if last:   # Ended without the object's name
+                    end = best(run)
+                    yield from decide(run, end)
+                    yield "malformed", tail(run, end) + RADOSLIST_FS + piece, None
+                    return
+                state = "key"
+                continue
+            if state == "first":
+                if last:   # No objects: only bare names, if any
+                    rest = piece[:-1] if piece.endswith(b"\n") else piece
+                    for name in split_names(rest) if rest else []:
+                        yield "bare", name, None
+                    return
+                segment_choices = choices(piece, True, False)
+                run = [(piece, segment_choices, [unary(c) for c in segment_choices], [0] * len(segment_choices))]
+                state = "bucket"
+                continue
+            if last:
+                if not piece.endswith(b"\n") or len(piece) < 2:
+                    end = best(run)
+                    yield from decide(run, end)
+                    yield "malformed", tail(run, end) + RADOSLIST_FS + piece, None
+                    return
+                piece = piece[:-1]
+            segment_choices = choices(piece, False, last)
+            if not segment_choices:
+                end = best(run)
+                yield from decide(run, end)
+                yield "malformed", tail(run, end) + RADOSLIST_FS + piece, None
+                run, state = [(b"", [(None, 0)], [0], [0])], "bucket"
+                continue
+            prev_seg, prev_choices, prev_scores, _ = run[-1]
+            if len(segment_choices) == 1 and len(prev_choices) == 1 and len(run) == 1 and not last:
+                # The usual case: this segment and the one before split only one way
+                (pe, pp), = prev_choices
+                start = 0 if pe is None else pe + 1
+                if pp > start:
+                    for name in split_names(prev_seg[start:pp - 1]):
+                        yield "bare", name, None
+                yield "object", prev_seg[pp:], piece[:segment_choices[0][0]]
+                run, state = [(piece, segment_choices, [0], [0])], "bucket"
+                continue
+            scores, back = [], []
+            for choice in segment_choices:
+                options = [prev_scores[i] + score(prev_seg, prev, piece, choice) for i, prev in enumerate(prev_choices)]
+                back.append(options.index(max(options)))
+                scores.append(max(options))
+            run.append((piece, segment_choices, scores, back))
+            if last:
+                end = best(run)
+                yield from decide(run, end)
+                e = segment_choices[end][0]
+                for name in split_names(piece[e + 1:]) if e < len(piece) else []:
+                    yield "bare", name, None
+                return
+            if len(segment_choices) == 1 or len(run) > 4096:   # The end of a run ( or a bound on its length )
+                end = 0 if len(segment_choices) == 1 else best(run)
+                yield from decide(run, end)
+                run = cut(run, end)
+            state = "bucket"
 
 
 def iter_json_array(stream) -> Iterator:
@@ -4775,7 +5136,7 @@ class RepeatedDataRepairer:
         self.ioctxs = ceph.open_data_ioctxs()
         self.apply = repair
         self.source_bucket = source_bucket
-        self.markers: Dict[str, Optional[str]] = {}
+        self.stats: Dict[str, Optional[Dict]] = {}   # 'bucket stats' by bucket ( None: failed )
         self.layouts: Dict[Tuple[str, str], Dict] = {}   # ( bucket, head object ) -> data layout
 
     def close(self) -> None:
@@ -4861,21 +5222,30 @@ class RepeatedDataRepairer:
                 return "error", 0
         return "missing", 0
 
-    def bucket_marker(self, bucket: str) -> Optional[str]:
-        """The bucket's marker ( cached ), or None if 'bucket stats' fails."""
-        if bucket not in self.markers:
+    def bucket_stats(self, bucket: str) -> Optional[Dict]:
+        """The bucket's 'bucket stats' ( cached ), or None if it fails."""
+        if bucket not in self.stats:
             stats, err = self.radosgw_admin(["bucket", "stats", f"--bucket={bucket}"])
             if stats is None:
                 logger.error("%s", err)
-            self.markers[bucket] = stats.get("marker") if stats else None
-        return self.markers[bucket]
+            self.stats[bucket] = stats if isinstance(stats, dict) else None
+        return self.stats[bucket]
+
+    def bucket_marker(self, bucket: str) -> Optional[str]:
+        """The bucket's marker, or None if 'bucket stats' fails."""
+        stats = self.bucket_stats(bucket)
+        return stats.get("marker") if stats else None
 
     def object_stat(self, bucket: str, name: str, instance: Optional[str]) -> Tuple[Optional[Dict], str]:
-        """'radosgw-admin object stat' of an object ( version )."""
-        args = ["object", "stat", f"--bucket={bucket}", f"--object={name}"]
-        if instance:
-            args.append(f"--object-version={instance}")
-        return self.radosgw_admin(args)
+        """
+        'radosgw-admin object stat' of the object ( version ) whose head is read.  With
+        no instance, the plain head's: '--object-version=null', which RGW reads from
+        that head.  Without a version, RGW follows a versioned object's OLH to its
+        current version, whose layout another head ( e.g. an older null version's )
+        does not share.  ( An unversioned object's head is the same either way. )
+        """
+        return self.radosgw_admin(["object", "stat", f"--bucket={bucket}", f"--object={name}",
+                                   f"--object-version={instance or 'null'}"])
 
     def read_object(self, head: str, locator: str, layout: Dict, keep: int = 0) -> Tuple[Optional[str], bytes, str]:
         """
@@ -4985,19 +5355,40 @@ class RepeatedDataRepairer:
 
     def list_candidates(self, bucket: str, wanted: set) -> Tuple[Dict[Tuple[str, int], List[Tuple[str, str]]], str]:
         """
-        List a bucket's index ( 'bi list', streamed ) for the objects whose ETag and
-        size are in wanted.
+        List a bucket's index ( 'bi list', streamed, one index shard at a time: see
+        BI_LIST_LIMIT ) for the objects whose ETag and size are in wanted.
 
         Returns:
             ( { ( etag, size ): [ ( S3 name, instance ) ] }, error text or "" )
         """
         found: Dict[Tuple[str, int], List[Tuple[str, str]]] = defaultdict(list)
-        cmd = ["radosgw-admin", "bi", "list", f"--bucket={bucket}"]
-        logger.info("Listing the index of bucket %s for sources", bucket)
+        stats = self.bucket_stats(bucket) or {}
+        try:
+            num_shards = int(stats.get("num_shards", 0) or 0)
+        except (TypeError, ValueError):
+            num_shards = 0
+        logger.info("Listing the index of bucket %s for sources ( %i shard(s) )", bucket, max(num_shards, 1))
+        # An unsharded index ( num_shards 0 or 1 ) is listed whole
+        for shard in range(num_shards) if num_shards > 1 else [None]:
+            err = self.list_shard_candidates(bucket, shard, wanted, found)
+            if err:
+                return found, err
+        return found, ""
+
+    def list_shard_candidates(self, bucket: str, shard: Optional[int], wanted: set,
+                              found: Dict[Tuple[str, int], List[Tuple[str, str]]]) -> str:
+        """List one index shard ( or, with shard None, the whole index ) into found; returns error text or ""."""
+        cmd = ["radosgw-admin", "bi", "list", f"--bucket={bucket}", bi_list_max_entries()]
+        where = bucket
+        if shard is not None:
+            cmd.append(f"--shard-id={shard}")
+            where = f"{bucket} ( index shard {shard} )"
+        count = 0
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               encoding="utf-8", errors="surrogateescape") as bil:
             try:
                 for e in iter_json_array(bil.stdout):
+                    count += 1
                     ent = e.get("entry", {}) if isinstance(e, dict) else {}
                     if e.get("type") != "plain" or not ent.get("exists", True) or int(ent.get("flags") or 0) & 0xc:
                         continue   # Not an object version: a delete marker ( 0x4 ) or version marker ( 0x8 )
@@ -5011,10 +5402,12 @@ class RepeatedDataRepairer:
                                            ent.get("instance", "")))
             except ValueError as e:
                 bil.kill()
-                return found, f"'bi list' of {bucket}: {e}"
+                return f"'bi list' of {where}: {e}"
         if bil.returncode != 0:
-            return found, f"'bi list' of {bucket} exited with code {bil.returncode}"
-        return found, ""
+            return f"'bi list' of {where} exited with code {bil.returncode}"
+        if count >= BI_LIST_LIMIT:
+            return f"'bi list' of {where} stopped at its limit of {BI_LIST_LIMIT} entries: the listing may be incomplete"
+        return ""
 
     def check_source(self, bucket: str, name: str, instance: str, rec: Dict) -> Optional[Dict]:
         """A candidate source, read and checked: its entry, with "intact", or None if it can't be read."""
@@ -5203,7 +5596,7 @@ def format_repeat_check(rec: Dict) -> str:
     return line
 
 
-def main() -> None:
+def main() -> int:
     """
     Main entry point for the rgw-gap-list tool.
 
@@ -5245,7 +5638,10 @@ def main() -> None:
     # command lines (e.g. OPTS in /etc/default/rgw-gap-list) keep working.
     parser.add_argument("-n", "--norandom", default = False, action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("-N", "--namespace", default = 'rgw-gap-list', help="What namespace to use for sync / results objects. Default: rgw-gap-list")
-    parser.add_argument("-p", "--pool", default = DEFAULT_POOLS, help=f"Bucket Data Pool(s), default '{DEFAULT_POOLS}', quoted space separated list is supported.  An empty value means the default.")
+    parser.add_argument("-p", "--pool", default = None,
+                        help=f"Bucket Data Pool(s), default '{DEFAULT_POOLS}', quoted space separated list is supported.  "
+                             "An empty value means the default.  Each pool named must exist; a missing default pool is "
+                             "skipped with a warning.")
     parser.add_argument("--promexport",  default = False, action="store_true", help="Prometheus Export.  All other processing and output options are ignored if this flag is specified.")
     parser.add_argument("-s", "--syncpool", default = 'default.rgw.buckets.index', help="Synchronization / Queuing pool for the script to use, default 'default.rgw.buckets.index'.")
     parser.add_argument("-r", "--report",  default = False, action="store_true", help="Generate bucket scrub metadata report.")
@@ -5349,25 +5745,33 @@ def main() -> None:
             sys.exit(1)
         return valid
 
+    def read_names(path: str, option: str) -> List[str]:
+        """The lines of a bucket list file, or exit 1 if it can't be read."""
+        try:
+            with open(path, encoding="utf-8") as names:
+                return [line.strip() for line in names]
+        except (OSError, UnicodeDecodeError) as e:
+            logger.critical("Unable to read the bucket file %s ( %s ): %s.  Exiting.", path, option, e)
+            sys.exit(1)
+
     if args.excludelist.strip():
         exclude_bucket_list = parse_bucket_names(args.excludelist.split(), "the exclude bucket list (-e)")
     elif args.excludefile:
-        with open(args.excludefile, encoding="utf-8") as elist:
-            exclude_bucket_list = parse_bucket_names([line.strip() for line in elist], f"the exclude bucket file {args.excludefile}")
+        exclude_bucket_list = parse_bucket_names(read_names(args.excludefile, "-f"), f"the exclude bucket file {args.excludefile}")
 
     if args.bucketlist.strip():
         bucket_list = parse_bucket_names(args.bucketlist.split(), "the bucket list (-b)")
     elif args.listfile:
-        with open(args.listfile, encoding="utf-8") as blist:
-            bucket_list = parse_bucket_names([line.strip() for line in blist], f"the bucket list file {args.listfile}")
+        bucket_list = parse_bucket_names(read_names(args.listfile, "-l"), f"the bucket list file {args.listfile}")
 
     with CephClusterConnection(
             ceph_conf=args.conf,
             client_name=args.ceph_client_name,
             client_keyring=args.ceph_client_keyring,
-            pool_names=(args.pool.strip() or DEFAULT_POOLS).split(),  # Empty value = default
+            pool_names=((args.pool or "").strip() or DEFAULT_POOLS).split(),  # Empty value = default
             sync_pool=args.syncpool,
-            namespace=args.namespace
+            namespace=args.namespace,
+            pools_required=bool((args.pool or "").strip())
             ) as ceph:
         with CephGapScanner(ceph) as scanner:
             scanner.max_inflight = max(args.inflight,1)
@@ -5403,6 +5807,7 @@ def main() -> None:
                     # Only after a normal finish: a signal or error exits without waiting
                     # ( a repair's write is a single atomic RADOS op )
                     scanner.finish_repairs()
+                    scanner.report_repairs()
             except BrokenPipeError:
                 # Redirect stdout to /dev/null to avoid a second BrokenPipeError at exit
                 devnull = os.open(os.devnull, os.O_WRONLY)
@@ -5412,7 +5817,8 @@ def main() -> None:
                     repairer.close()
                 if scanner.repeat_checker is not None:
                     scanner.repeat_checker.close()
+            return scanner.exit_status()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

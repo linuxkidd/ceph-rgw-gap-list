@@ -87,6 +87,9 @@ Options
    Dump the gap and repeated data results from RADOS object contents. All
    other options are ignore ( except -j ).  Repeated data is listed as
    ``s3://<bucket>/<object> REPEATED DATA <head> <size> period <period>``.
+   In this text output ( and ``-x``'s ), a carriage return or newline in a
+   name is printed as ``\r`` / ``\n``, so each entry is one line; ``-j``
+   output gives names unchanged.
 
 .. option:: -i INFLIGHT, --inflight INFLIGHT
 
@@ -111,7 +114,8 @@ Options
 
    Bucket Data Pool(s) as a quoted space separated list, default 
    'default.rgw.buckets.data default.rgw.buckets.non-ec'. An empty value
-   means the default.
+   means the default. Each pool named must exist; a missing default pool is
+   skipped with a warning.
 
 .. option:: --promexport
 
@@ -288,34 +292,7 @@ at the end.  A process stopped by a signal leaves the queued buckets
 unchecked: run ``-x --repair`` for them.
 
 Index shard scans
-=================
-
-With --per-shard, a bucket with at least MIN_SHARDS index shards is scanned
-one index shard at a time, by --shard-jobs threads in each process and by
-every process that reaches it, so one huge bucket is not limited to one
-``bucket radoslist`` stream.  Smaller buckets are still scanned with
-``bucket radoslist``.
-
-An index shard's RADOS objects are listed as ``bucket radoslist`` lists them:
-its entries ( ``radosgw-admin bi list --shard-id`` ), each head's manifest
-( decoded by ``ceph-dencoder`` ), every version and its OLH, and the parts of
-incomplete multipart uploads, listed under ``<upload prefix>.<part number>``.
-DLO / SLO segments are not followed into other buckets, and an object whose
-head can't be read fails its index shard rather than being left out.  -i
-limits the stats in flight across all of a process's index shards.
-
-Index shard scans hold ``lock.<bucket>`` shared, so they never run alongside
-a ``bucket radoslist`` scan of the bucket.  The run is kept in
-``shard-state.<bucket>``, and each index shard is claimed with its own lock,
-``lock-shard.<bucket>:<shard>``.  Whoever finds every index shard done records
-the bucket's totals.  If only failed index shards are left, the bucket is
-marked FAILED and the next scan rescans only those.  A new run starts after
-the maximum age ( -a ), or when the bucket's index shard count, its marker or
-the -m prefix changes.  Gaps are stored per index shard
-( ``results.<bucket>:<run>/<shard>.<n>`` ) and read by -g, -x, -r and
---promexport as any other bucket's; -r shows a run's progress.
-
-When buckets are checked
+==========When buckets are checked
 ========================
 
 The gap scan and the repeated data check are scheduled on their own.  A
@@ -359,6 +336,23 @@ objects in the sync namespace:
 When scanning all buckets, the bucket list is streamed from
 ``radosgw-admin bucket list`` (twice: once to count, once to process), so
 memory use does not grow with the number of buckets.
+
+Exit status
+===========
+
+0
+   The run completed. Damage found is reported (``-g``, ``-x``,
+   ``--promexport``), not an error.
+
+1
+   A bucket's scan or one of its index shard scans (``--per-shard``) failed,
+   a stored result could not be verified (``-x``), a repeated data check or
+   repair failed, a ``-l`` / ``-f`` file can't be read, a pool named with
+   ``-p`` or the sync pool doesn't exist, or the cluster can't be reached.
+
+2
+   The command line is invalid (an unknown option, or options that can't be
+   used together).
 
 Examples
 ========
