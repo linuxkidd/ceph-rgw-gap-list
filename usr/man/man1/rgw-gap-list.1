@@ -1,4 +1,4 @@
-.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 6.2" "User Commands"
+.TH "RGW-GAP-LIST" "1" "December 2026" "Ceph RGW Gap List Tool 6.2.1" "User Commands"
 .SH NAME
 rgw-gap-list \- Ceph RGW bucket gap detection and consistency checking tool
 .SH SYNOPSIS
@@ -41,7 +41,7 @@ Ceph Client Keyring file to use. Default: librados' search path for the client n
 Remove all sync, results and leftover lock objects, then Exit. Used to clear all synchronized bucket status data and gap results. Refused while other processes are active.
 .TP
 \fB\-g, \-\-gaps\fR
-Dump the gap and repeated data results from RADOS object contents. All other options are ignore ( except -j ). Repeated data is listed as \fIs3://<bucket>/<object> REPEATED DATA <head> <size> period <period>\fR.
+Dump the gap and repeated data results from RADOS object contents. All other options are ignore ( except -j ). Repeated data is listed as \fIs3://<bucket>/<object> REPEATED DATA <head> <size> period <period>\fR. In this text output ( and \-x's ), a carriage return or newline in a name is printed as \fI\\r\fR / \fI\\n\fR, so each entry is one line; \-j output gives names unchanged.
 .TP
 \fB\-i INFLIGHT, \-\-inflight INFLIGHT\fR
 Maximum number of in-flight ops to allow without a response. With \-x, the number of objects being verified, each with one stat per data pool. Default: 15000.

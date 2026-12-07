@@ -87,6 +87,9 @@ Options
    Dump the gap and repeated data results from RADOS object contents. All
    other options are ignore ( except -j ).  Repeated data is listed as
    ``s3://<bucket>/<object> REPEATED DATA <head> <size> period <period>``.
+   In this text output ( and ``-x``'s ), a carriage return or newline in a
+   name is printed as ``\r`` / ``\n``, so each entry is one line; ``-j``
+   output gives names unchanged.
 
 .. option:: -i INFLIGHT, --inflight INFLIGHT
 
