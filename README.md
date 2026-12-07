@@ -10,7 +10,7 @@ The `rgw-gap-list` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
-Current version: **6.2** (see the change log at the top of `usr/bin/rgw-gap-list`).
+Current version: **6.2.1** (see the change log at the top of `usr/bin/rgw-gap-list`).
 
 ## Contents
 

@@ -3,9 +3,12 @@
 """
 By: Michael J. Kidd (linuxkidd)
 Last Revision: 2026-12-06
-Version: 6.2
+Version: 6.2.1
 
 ## Major version change log
+v6.2.1: '-g' and '-x' text output escapes a carriage return or newline in a
+        name as '\\r' / '\\n', so each entry stays on one line ( '-j' output
+        is unchanged: JSON escapes them already ).
 v6.2: Fixes from testing 6.1:
       - The source search of '--source-search' / '--repair' listed only the
         first 1000 index entries: 'radosgw-admin bi list' stops at
@@ -254,6 +257,14 @@ DEFAULT_POOLS = 'default.rgw.buckets.data default.rgw.buckets.non-ec'
 # has more entries: a bucket's index is listed one shard at a time, and a listing
 # that returns BI_LIST_LIMIT entries is taken as cut short.
 BI_LIST_LIMIT = 2147483647
+
+
+def text_line(line: str) -> str:
+    """
+    A line of '-g' / '-x' text output with each carriage return or newline ( in
+    an object name ) escaped as '\\r' / '\\n', so every entry is one line.
+    """
+    return line.replace("\r", "\\r").replace("\n", "\\n")
 
 
 def bi_list_max_entries() -> str:
@@ -2076,17 +2087,17 @@ class CephGapScanner:
             for bucket_name, bucket_data in gap_results.items():
                 for object_name, object_data in bucket_data.items():
                     for rados_object in object_data['missing_rados_objects']:
-                        print(f"s3://{bucket_name}/{object_name} {missing_text} {rados_object}")
+                        print(text_line(f"s3://{bucket_name}/{object_name} {missing_text} {rados_object}"))
                         missing_count += 1
                     repeated = object_data.get("repeated_data")
                     if repeated:
-                        print(f"s3://{bucket_name}/{object_name} {repeat_text} {repeated['rados_object']} "
-                              f"{repeated['size']} period {repeated['period']}")
+                        print(text_line(f"s3://{bucket_name}/{object_name} {repeat_text} {repeated['rados_object']} "
+                                        f"{repeated['size']} period {repeated['period']}"))
                         if repeated.get("check"):
-                            print(check_line(repeated["check"]))
+                            print(text_line(check_line(repeated["check"])))
             for rec in repaired:
-                print(f"s3://{rec['bucket']}/{rec['key']} REPAIRED REPEATED DATA {rec['head_object']}")
-                print(check_line(rec))
+                print(text_line(f"s3://{rec['bucket']}/{rec['key']} REPAIRED REPEATED DATA {rec['head_object']}"))
+                print(text_line(check_line(rec)))
 
         if not self.json:
             verified="Verified " if verify else ""

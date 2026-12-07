@@ -10,6 +10,7 @@ All reports read the results stored in the cluster, so they can be run from any 
 - `-g` lists the recorded gaps; `-x` re-checks them against RADOS and lists those still missing, warning about any that could not be checked.
 - `--promexport` prints Prometheus metrics: gap counts per bucket and kind, repeated data objects per bucket and their check outcomes, bucket scan states, last completion time, and active hosts / processes.
 - `-j` switches `-g`, `-r` and `-x` to JSON output.
+- In the text output of `-g` and `-x`, a carriage return or newline in an object name is printed as `\r` / `\n`, so each entry stays on one line. `-j` output gives names unchanged.
 - `-x --source-search` and `-x --repair` check repeated data further: see [Repeated data: source search and repair](repeated-data-repair.md).
 - `-d` is not a report: it removes all sync, results and leftover lock objects (refused while other processes are active).
 
@@ -26,6 +27,7 @@ See the [Worked example](example.md) for the output of each.
 - `-g` shows the results of each bucket's last scan, unchanged by `-x`. Only `-x --source-search` and `-x --repair` store anything (their checks), until the bucket is next checked for repeated data.
 - `-x` checks only what was recorded: it finds no new gaps or damage. Run a scan for that.
 - `-j` covers `-g`, `-r` and `-x` only.
+- In `-g` / `-x` text output, a name holding a real newline looks the same as one holding a backslash followed by `n` (and likewise for `\r`). Use `-j` where that matters, for example to act on the names.
 
 ---
 
