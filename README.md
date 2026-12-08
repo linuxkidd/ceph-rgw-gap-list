@@ -10,7 +10,7 @@ The `rgw-gap-list` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
-Current version: **7.0** (see the change log at the top of `src/rgw_gap_list/__init__.py`).
+Current version: **8.0** (see the [change log](CHANGELOG.md)).
 
 ## Contents
 
