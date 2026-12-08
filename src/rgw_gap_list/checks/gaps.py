@@ -113,18 +113,3 @@ class GapCheckMixin:
                     if flags and all(f & self.FLAG_DELETE_MARKER for f in flags):
                         found[(object_name, rados_object)] = "a delete marker ( it has no RADOS object )"
         return found
-
-    def resolve_suspect_gaps(self, bucket_name: str) -> None:
-        """Record the suspect gaps of a bucket's scan that are real ( see false_gaps )."""
-        if not self.suspect_gaps:
-            return
-        found = self.false_gaps(bucket_name, self.suspect_gaps)
-        for object_name, rados_object in self.suspect_gaps:
-            if (object_name, rados_object) in found:
-                logger.info("Not a gap: s3://%s/%s %s is %s", bucket_name, object_name, rados_object,
-                            found[(object_name, rados_object)])
-            else:
-                self.add_result_entry(bucket_name=bucket_name, object_name=object_name, rados_object=rados_object)
-        if found:
-            logger.info("%i RADOS object(s) listed by 'bucket radoslist' for s3://%s are not gaps", len(found), bucket_name)
-        self.suspect_gaps = []

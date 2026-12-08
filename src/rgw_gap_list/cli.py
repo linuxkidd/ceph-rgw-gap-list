@@ -1,5 +1,5 @@
 """
-rgw-gap-list's scanner, reports and command line ( see the package docstring ).
+rgw-gap-list's command line: its options, and the scan or report they ask for.
 """
 
 import argparse
@@ -19,16 +19,6 @@ from .util import LOG_LEVELS, logger, parse_size, signal_handler
 
 
 DEFAULT_POOLS = 'default.rgw.buckets.data default.rgw.buckets.non-ec'
-
-
-# Index shard scanning ( --per-shard ): list a bucket's RADOS objects one bucket index
-# shard at a time, instead of 'bucket radoslist', so several threads and processes can
-# scan one huge bucket at once.  IndexShardLister collects a shard's RADOS objects;
-# IndexShardScan checks them; CephGapScanner.process_bucket_shards coordinates.
-
-
-# Repeated data ( issue #16 ): detection ( RepeatChecker ), confirmation, source search
-# and RADOS-level repair ( RepeatedDataRepairer )
 
 
 def main() -> int:

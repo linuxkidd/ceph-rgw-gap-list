@@ -12,6 +12,7 @@ import time
 from typing import Iterator, List, Dict, Optional, Tuple
 
 from ..ceph.radosgw_admin import BucketListError
+from .bucket import BucketScan
 from ..util import logger
 
 
@@ -96,13 +97,7 @@ class SchedulerMixin:
         Args:
             bucket_name (str): Name of the bucket to process
         """
-        self.bucket_object_count = 0
-        self.bucket_objects_processed = 0
-        self.bucket_objects_with_gaps = 0
-        self.bucket_gap_objects = set()
-        self.reset_repeat_stats()
-        self.bucket_stat_errors = 0
-        self.repair_pending = []
+        self.current_scan = None   # The heartbeat's counts are this bucket's from now on
 
         logger.info("Checking %s via sync state", bucket_name)
         meta = self.get_bucket_meta(bucket_name)
@@ -136,12 +131,11 @@ class SchedulerMixin:
             if not any(plan):
                 self.run_counts["skipped: recently scanned"] += 1
                 return None
-            self.do_gaps, self.do_repeat = plan
-            self.count_scan()
-            self.scan_bucket(bucket_name)
-            self.queue_repairs(bucket_name)
+            scan = self.current_scan = BucketScan(self, bucket_name, *plan)
+            self.count_scan(scan)
+            self.scan_bucket(scan, bucket_name)
+            scan.queue_repairs(bucket_name)
         finally:
-            self.do_gaps = self.do_repeat = True
             self.release_bucket_lock(bucket_name)
 
         return None
@@ -337,11 +331,11 @@ class SchedulerMixin:
         self.report_run()
         return None
 
-    def count_scan(self) -> None:
+    def count_scan(self, scan: BucketScan) -> None:
         """Count a bucket scan, by the checks it makes, for the run summary."""
-        if self.do_gaps and self.repeat_on():
+        if scan.do_gaps and scan.repeat_on():
             self.run_counts["scanned: gaps and repeated data"] += 1
-        elif self.do_gaps:
+        elif scan.do_gaps:
             self.run_counts["scanned: gaps"] += 1
         else:
             self.run_counts["scanned: repeated data"] += 1
