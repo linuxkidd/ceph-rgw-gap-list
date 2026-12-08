@@ -12,7 +12,7 @@ from typing import List
 
 from .ceph.connection import CephClusterConnection
 from .ceph.names import BUCKET_NAME_RE
-from .checks import CHECK_CLASSES, new_checks
+from .checks import CheckError, check_classes, new_checks
 from .scan.scanner import CephGapScanner
 from .util import LOG_LEVELS, logger, signal_handler
 
@@ -36,6 +36,12 @@ def main() -> int:
     which buckets to process, how to filter results, and where to store synchronization
     data.
     """
+
+    try:
+        classes = check_classes()
+    except CheckError as e:
+        print(f"rgw-gap-list: {e}", file=sys.stderr)   # A broken install: before logging is set up
+        return 1
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
@@ -75,7 +81,7 @@ def main() -> int:
     parser.add_argument("-j", "--json",  default = False, action="store_true", help="Use JSON format for bucket scrub metadata report. Only considered with -g, -r and -x")
     parser.add_argument("-v", "--verbosity", default = 0, action="count", help="Optional: Verbosity level, multiple -v's are supported for higher verbosity, example: -vvv")
     parser.add_argument("-x", "--verify", default = False, action="store_true", help="Used to verify the results from a prior run: missing objects are stat'd again, and repeated data re-checked.")
-    for check_class in CHECK_CLASSES:   # Each check's own options
+    for check_class in classes:   # Each check's own options
         check_class.add_arguments(parser)
     parser.add_argument("--per-shard", default = None, nargs="?", const=97, type=int, metavar="MIN_SHARDS",
                         help="Scan buckets with at least MIN_SHARDS ( default 97 ) bucket index shards one index shard at "
@@ -86,7 +92,7 @@ def main() -> int:
     args = parser.parse_args()
 
     scanning = not (args.promexport or args.gaps or args.report or args.delete or args.verify)
-    for check_class in CHECK_CLASSES:
+    for check_class in classes:
         check_class.validate(args, parser, scanning)
     if args.per_shard is not None:
         if not scanning:

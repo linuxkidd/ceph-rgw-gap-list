@@ -306,8 +306,9 @@ class StateStoreMixin:
                 self.ceph.write_syncpool_omap(f"{self.SYNC_OBJECT_NAME}.{self.hash_bucket_name(bucket_name)}",
                                               bucket_name, json.dumps(meta))
                 self.run_counts["metadata upgraded"] += 1
-                logger.info("Bucket %s: sync state upgraded ( last repeated data check: %s )", bucket_name,
-                            self.format_time(meta["repeat_scan_time"]) if meta["repeat_scan_time"] else "never")
+                logger.info("Bucket %s: sync state upgraded ( last made: %s )", bucket_name,
+                            ", ".join(f"{check.title} {self.format_time(meta[check.completed_field])}"
+                                      if meta.get(check.completed_field) else f"{check.title} never" for check in self.checks))
         finally:
             self.release_bucket_lock(bucket_name)
 
@@ -380,22 +381,27 @@ class StateStoreMixin:
                     logger.error("Results object %s is not valid JSON, results for %s are incomplete.", results_object, bucket_name)
                     continue
 
-                # An S3 object's gaps can span more than one results object (a flush at 4mb
-                # happens mid-object), so merge the missing lists rather than replacing them.
+                # An S3 object's entry can span more than one results object ( a flush at 4mb
+                # happens mid-object ), so a check's list ( e.g. the gaps ) is merged rather
+                # than replaced.
                 for object_name, object_data in object_results.items():
-                    if object_name in bucket_gap_results:
-                        merged = bucket_gap_results[object_name]
-                        merged["missing_rados_objects"].extend(object_data.get("missing_rados_objects", []))
-                        merged["epoch"] = max(merged.get("epoch", 0), object_data.get("epoch", 0))
-                        if "repeated_data" in object_data:
-                            merged["repeated_data"] = object_data["repeated_data"]
-                    else:
+                    object_data.pop("short_head", None)   # Entries recorded by 5.7 / 5.8 are ignored
+                    merged = bucket_gap_results.get(object_name)
+                    if merged is None:
                         bucket_gap_results[object_name] = object_data
-                    # Entries recorded by 5.7 / 5.8 ( "short_head" ) are ignored
-                    bucket_gap_results[object_name].pop("short_head", None)
-                    if not bucket_gap_results[object_name].get("missing_rados_objects") \
-                            and "repeated_data" not in bucket_gap_results[object_name]:
-                        del bucket_gap_results[object_name]
+                        continue
+                    merged["epoch"] = max(merged.get("epoch", 0), object_data.get("epoch", 0))
+                    for check in self.checks:
+                        value = object_data.get(check.result_key)
+                        if isinstance(check.empty_result, list):
+                            merged.setdefault(check.result_key, []).extend(value or [])
+                        elif value is not None:
+                            merged[check.result_key] = value
+
+            # Only the entries holding a result ( an empty list, e.g. no gaps, is none )
+            for object_name in [name for name, entry in bucket_gap_results.items()
+                                if not any(entry.get(check.result_key) for check in self.checks)]:
+                del bucket_gap_results[object_name]
 
         if not cache:
             self.gap_header_data = None

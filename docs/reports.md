@@ -19,7 +19,7 @@ See the [Worked example](example.md) for the output of each.
 ## Exit status
 
 - **0**: the run completed: every bucket due was scanned (or skipped as recently scanned or being scanned elsewhere), and, with `-x` or `--repair`, every result was verified and every repeated data check and repair was made. Damage found is reported, not an error: use `-g` / `-x` or `--promexport` for it.
-- **1**: something failed. A bucket's scan or one of its index shard scans (`--per-shard`) failed (the run summary counts it, and `-r` shows why), a stored result could not be verified (`-x`), a repeated data check or repair failed (ERROR / FAILED, shown by `-g`), a `-l` / `-f` file can't be read, a pool named with `-p` or the sync pool doesn't exist, or the cluster can't be reached.
+- **1**: something failed. A bucket's scan or one of its index shard scans (`--per-shard`) failed (the run summary counts it, and `-r` shows why), a stored result could not be verified (`-x`), a repeated data check or repair failed (ERROR / FAILED, shown by `-g`), a `-l` / `-f` file can't be read, a pool named with `-p` or the sync pool doesn't exist, the cluster can't be reached, or a check module can't be loaded (see [Writing a check](writing-a-check.md)).
 - **2**: the command line is invalid (an unknown option, or options that can't be used together).
 
 ## Limitations and known issues

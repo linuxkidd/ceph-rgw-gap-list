@@ -22,6 +22,7 @@ Current version: **7.0** (see the change log at the top of `src/rgw_gap_list/__i
 6. [Reports and verification](docs/reports.md): `-r`, `-g`, `-x`, JSON output and the exit status
 7. [Worked example](docs/example.md): sample output of every command, on a bucket with a gap and three damaged copies
 8. [Prometheus exporter](docs/prometheus.md): `--promexport`: each metric and its labels, and how to collect them
+9. [Writing a check](docs/writing-a-check.md): adding a check of your own: how a scan runs it, the rules, and a complete example
 
 The man page (`man rgw-gap-list`) and `rgw-gap-list --help` describe every option.
 

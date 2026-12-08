@@ -330,8 +330,8 @@ class ShardRunMixin:
             # A new run started meanwhile ( and removed this run's results ): don't leave any behind
             logger.info("The index shard run of %s changed: discarding the results of index shard %i", bucket_name, shard)
             self.delete_shard_results(bucket_name, run_id, shard, int(state.get("results_obj_count", 0)))
-        logger.info("Index shard %i of %s: %i RADOS objects, %i gap(s) in %.1fs", shard, bucket_name, count,
-                    worker.counts().get("gap_count", 0), end - start)
+        logger.info("Index shard %i of %s: %i RADOS objects%s in %.1fs", shard, bucket_name, count,
+                    worker.found(), end - start)
 
     def finish_shard_run(self, scan: BucketScan, bucket_name: str, run: Dict) -> None:
         """
@@ -383,11 +383,12 @@ class ShardRunMixin:
                              f"{len(unfinished)} of {num_shards} index shard(s) not scanned ( shard {unfinished[0]}: {first} ); "
                              "the next scan rescans only those")
             return
+        found = scan.found()   # Before end_bucket resets the counts
         self.end_bucket(scan, bucket_name, totals["rados_obj_count"])
         current["end_time"] = now
         self.ceph.write_syncpool_omap(self.shard_state_object(bucket_name), "run", json.dumps(current))
-        logger.info("Index shard run %s of %s finished: %i RADOS objects, %i gap(s)", current["run_id"], bucket_name,
-                    totals["rados_obj_count"], totals.get("gap_count", 0))
+        logger.info("Index shard run %s of %s finished: %i RADOS objects%s", current["run_id"], bucket_name,
+                    totals["rados_obj_count"], found)
 
     def shard_results_objects(self, bucket_name: str, header: Dict) -> List[str]:
         """The results objects of a bucket's index shard run, in shard order."""

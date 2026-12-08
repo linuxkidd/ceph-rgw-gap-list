@@ -5,7 +5,9 @@ type ), such as gaps ( checks/gaps.py ) or repeated data ( checks/repeat ).
 A check is one module in rgw_gap_list.checks: a Check subclass ( one instance per
 process ) and a BucketCheck subclass ( its part of one bucket's, or one index
 shard's, scan ).  The scanner calls them through the methods below: each has a
-default that does nothing, so a check implements only what it needs.
+default that does nothing, so a check implements only what it needs.  The check
+is found there ( see checks/__init__.py ); docs/writing-a-check.md explains how a
+scan runs it and the rules it follows, with a complete example.
 
 What a check stores:
 - Its results: one field ( result_key ) in each S3 object's entry of the bucket's

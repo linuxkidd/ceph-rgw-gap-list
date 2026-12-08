@@ -94,6 +94,11 @@ class BucketScan:
         """Every check's counts, by name ( for the heartbeat )."""
         return {count: value for bc in self.checks.values() for count, value in bc.counts().items()}
 
+    def found(self) -> str:
+        """What the checks it makes found, for the log: e.g. ', gap_count 2, repeat_count 1'."""
+        return "".join(f", {count} {value}" for bc in self.made_checks() for count, value in bc.counts().items()
+                       if count in bc.RESULT_COUNTS)
+
     def after(self) -> None:
         """The scan is recorded: each check hands on what it found ( e.g. for repair )."""
         for bc in self.made_checks():

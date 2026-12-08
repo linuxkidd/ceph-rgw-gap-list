@@ -1,6 +1,6 @@
 # Prometheus exporter
 
-[⬆ Contents](../README.md#contents) · [← Worked example](example.md)
+[⬆ Contents](../README.md#contents) · [← Worked example](example.md) · [Writing a check →](writing-a-check.md)
 
 `rgw-gap-list --promexport` prints the stored results and scan states as Prometheus metrics (text exposition format) on stdout, and exits. It reads the results stored in the cluster, so it can run on any host with access to it.
 
@@ -82,4 +82,4 @@ Some alerts to consider: `rgw_gap_rados_objects_missing > 0`, `rgw_gap_repeated_
 
 ---
 
-[⬆ Contents](../README.md#contents) · [← Worked example](example.md)
+[⬆ Contents](../README.md#contents) · [← Worked example](example.md) · [Writing a check →](writing-a-check.md)
