@@ -12,10 +12,9 @@ from typing import List
 
 from .ceph.connection import CephClusterConnection
 from .ceph.names import BUCKET_NAME_RE
-from .checks.repeat.checker import RepeatChecker
-from .checks.repeat.repairer import RepeatedDataRepairer
+from .checks import CHECK_CLASSES, new_checks
 from .scan.scanner import CephGapScanner
-from .util import LOG_LEVELS, logger, parse_size, signal_handler
+from .util import LOG_LEVELS, logger, signal_handler
 
 
 DEFAULT_POOLS = 'default.rgw.buckets.data default.rgw.buckets.non-ec'
@@ -76,29 +75,8 @@ def main() -> int:
     parser.add_argument("-j", "--json",  default = False, action="store_true", help="Use JSON format for bucket scrub metadata report. Only considered with -g, -r and -x")
     parser.add_argument("-v", "--verbosity", default = 0, action="count", help="Optional: Verbosity level, multiple -v's are supported for higher verbosity, example: -vvv")
     parser.add_argument("-x", "--verify", default = False, action="store_true", help="Used to verify the results from a prior run: missing objects are stat'd again, and repeated data re-checked.")
-    parser.add_argument("--check-repeat", default = False, action="store_true",
-                        help="While scanning, also check the data of each single-part object whose head is larger than the repeat "
-                             "period, for the CopyObject damage of issue #16: data repeating its first period bytes, not matching "
-                             "its ETag.  Reads 64 KiB twice per such object, and only when those match the head and any "
-                             "tails ( the tails for the MD5: only the head is damaged )")
-    parser.add_argument("--rgw_get_obj_max_req_size", default = None, type=parse_size, metavar="SIZE",
-                        help="With --check-repeat: the repeat period, the rgw_get_obj_max_req_size the damaged copies were made with "
-                             "( K / M / G suffixes accepted ).  Default 4M.  Give it explicitly if the cluster's value was changed, "
-                             "e.g. as a workaround: the damage follows the value at the time of the copy")
-    parser.add_argument("--source-search", default = False, action="store_true",
-                        help="With -x: confirm each repeated data object against its manifest and ETag, search its bucket for an "
-                             "intact source ( the same ETag and size, its data matching the ETag ) and plan its repair ( dry run: "
-                             "nothing is written ).  One 'bi list' per bucket")
-    parser.add_argument("--repair", default = False, action="store_true",
-                        help="Repair repeated data at the RADOS level: as --source-search, then write an intact source's data over "
-                             "the damaged head's data, and check the object's MD5 against its ETag.  With -x, repairs the stored "
-                             "results; while scanning ( requires --check-repeat and --yes-i-really-really-mean-it ), repairs what "
-                             "the scan finds, on a separate thread")
-    parser.add_argument("--source-bucket", default = None, metavar="BUCKET",
-                        help="With -x --repair and a single bucket in -b: also search this bucket for sources ( e.g. the bucket "
-                             "the damaged objects were copied from )")
-    parser.add_argument("--yes-i-really-really-mean-it", default = False, action="store_true",
-                        help="Confirm --repair while scanning: repeated data is repaired without review")
+    for check_class in CHECK_CLASSES:   # Each check's own options
+        check_class.add_arguments(parser)
     parser.add_argument("--per-shard", default = None, nargs="?", const=97, type=int, metavar="MIN_SHARDS",
                         help="Scan buckets with at least MIN_SHARDS ( default 97 ) bucket index shards one index shard at "
                              "a time, instead of with 'bucket radoslist': several threads and processes scan one bucket at "
@@ -108,20 +86,8 @@ def main() -> int:
     args = parser.parse_args()
 
     scanning = not (args.promexport or args.gaps or args.report or args.delete or args.verify)
-    if args.promexport or args.gaps or args.report or args.delete:
-        if args.source_search or args.repair:
-            parser.error("--source-search and --repair are used with -x ( or --repair with a scan ), not with -g, -r, -d or --promexport")
-    if args.check_repeat and not scanning:
-        parser.error("--check-repeat is a scan option ( -x re-checks the stored results with their own period )")
-    if args.rgw_get_obj_max_req_size is not None and not args.check_repeat:
-        parser.error("--rgw_get_obj_max_req_size is only used with --check-repeat")
-    if args.source_search and not args.verify:
-        parser.error("--source-search is used with -x ( a scan with --repair always searches )")
-    if args.repair and scanning and not args.check_repeat:
-        parser.error("--repair while scanning repairs what --check-repeat finds: add --check-repeat")
-    if args.repair and scanning and not args.yes_i_really_really_mean_it:
-        parser.error("--repair while scanning writes to S3 objects' data without review.  Review first with "
-                     "'-x --source-search', repair with '-x --repair', or add --yes-i-really-really-mean-it")
+    for check_class in CHECK_CLASSES:
+        check_class.validate(args, parser, scanning)
     if args.per_shard is not None:
         if not scanning:
             parser.error("--per-shard is a scan option")
@@ -133,13 +99,6 @@ def main() -> int:
         parser.error("--shard-jobs must be at least 1")
     if args.shard_jobs != 4 and args.per_shard is None:
         parser.error("--shard-jobs is used with --per-shard")
-    if args.source_bucket is not None:
-        if not (args.verify and args.repair):
-            parser.error("--source-bucket is only used with -x --repair")
-        if len(args.bucketlist.split()) != 1:
-            parser.error("--source-bucket needs exactly one bucket in -b: the bucket whose objects are repaired")
-        if not BUCKET_NAME_RE.match(args.source_bucket):
-            parser.error(f"invalid bucket name {args.source_bucket!r} for --source-bucket")
 
     debug_level = min([len(LOG_LEVELS)-1,args.verbosity])
 
@@ -201,19 +160,16 @@ def main() -> int:
             namespace=args.namespace,
             pools_required=bool((args.pool or "").strip())
             ) as ceph:
-        with CephGapScanner(ceph) as scanner:
+        checks = new_checks()
+        for check in checks:
+            check.configure(args, ceph)
+        with CephGapScanner(ceph, checks) as scanner:
             scanner.max_inflight = max(args.inflight,1)
             scanner.match = args.match
             scanner.max_age = max(0,int(args.maxage))
             scanner.json = args.json
             scanner.per_shard_min = args.per_shard
             scanner.shard_jobs = args.shard_jobs
-            repairer = None
-            if args.repair or args.source_search:
-                repairer = RepeatedDataRepairer(ceph, repair=args.repair, source_bucket=args.source_bucket)
-                scanner.repairer = repairer
-            if args.check_repeat:
-                scanner.repeat_checker = RepeatChecker(ceph, args.rgw_get_obj_max_req_size or 4 << 20)
             try:
                 if args.promexport:
                     scanner.prometheus_exporter()
@@ -228,23 +184,19 @@ def main() -> int:
                 elif args.verify:
                     scanner.generate_gap_list(bucket_list = bucket_list, exclude_bucket_list = exclude_bucket_list, verify=True)
                 else:
-                    if repairer is not None:
-                        logger.warning("Repeated data found will be repaired ( --repair --yes-i-really-really-mean-it )")
-                        scanner.start_repairs(repairer)
+                    for check in checks:
+                        check.start()
                     scanner.process_list(bucket_list = bucket_list, exclude_bucket_list = exclude_bucket_list)
                     # Only after a normal finish: a signal or error exits without waiting
-                    # ( a repair's write is a single atomic RADOS op )
-                    scanner.finish_repairs()
-                    scanner.report_repairs()
+                    for check in checks:
+                        check.finish()
             except BrokenPipeError:
                 # Redirect stdout to /dev/null to avoid a second BrokenPipeError at exit
                 devnull = os.open(os.devnull, os.O_WRONLY)
                 os.dup2(devnull, sys.stdout.fileno())
             finally:
-                if repairer is not None:
-                    repairer.close()
-                if scanner.repeat_checker is not None:
-                    scanner.repeat_checker.close()
+                for check in checks:
+                    check.close()
             return scanner.exit_status()
 
 

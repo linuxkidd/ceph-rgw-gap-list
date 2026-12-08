@@ -1,6 +1,6 @@
 """
-Stored state in the sync pool: the sync objects ( each bucket's sync state ), the
-results objects, and the repeated data check records.
+Stored state in the sync pool: the sync objects ( each bucket's sync state ) and
+the results objects ( and, with them, each check's own objects: see Check.stored_prefixes ).
 """
 
 import hashlib
@@ -15,12 +15,10 @@ from ..util import logger
 
 
 class StateStoreMixin:
-    """The sync, results and repeated data check objects.  Part of CephGapScanner ( see scan/scanner.py )."""
+    """The sync and results objects.  Part of CephGapScanner ( see scan/scanner.py )."""
 
     RESULTS_OBJECT_NAME = "results"
     SYNC_OBJECT_NAME = "sync"
-    CHECKS_OBJECT_PREFIX = "repeat-checks."   # Repeated data checks / repairs: omap of repeat-checks.<bucket>, keyed by object
-    LEGACY_CHECKS_OBJECT_PREFIX = "checks."   # Checks stored by 5.7 / 5.8: ignored, removed with the results
 
     # Bucket sync state format.  2: the gap scan ( end_time ) and the repeated data
     # check ( repeat_scan_time, 0 = never ) are scheduled on their own.
@@ -158,15 +156,15 @@ class StateStoreMixin:
 
         logger.critical("Finished deleting sync objects.")
 
-    def delete_gap_objects(self, bucket_list: list = None, keep_checks: bool = False) -> None:
+    def delete_gap_objects(self, bucket_list: list = None, keep: tuple = ()) -> None:
         """
         Delete gap result objects for specified buckets.
 
         Args:
             bucket_list (list, optional): List of bucket names to delete results for.
                                           If None or empty, deletes all gap results.
-            keep_checks (bool): Keep the buckets' repeated data checks ( their
-                                repeated data is carried over, see start_bucket )
+            keep (tuple): Checks whose own objects are kept ( their results are
+                          carried over, see start_bucket )
         """
         remove_all = False
         if not isinstance(bucket_list, List):
@@ -182,10 +180,9 @@ class StateStoreMixin:
             # List the namespace rather than trusting the header, so results objects of
             # buckets missing from it (e.g. after a failed write) are removed too.
             logger.critical("Deleting gap results object(s)...")
-            for results_object in self.ceph.list_syncpool_objects(f"{self.RESULTS_OBJECT_NAME}.") + \
-                                  self.ceph.list_syncpool_objects(self.SHARD_STATE_PREFIX) + \
-                                  self.ceph.list_syncpool_objects(self.CHECKS_OBJECT_PREFIX) + \
-                                  self.ceph.list_syncpool_objects(self.LEGACY_CHECKS_OBJECT_PREFIX):
+            prefixes = [f"{self.RESULTS_OBJECT_NAME}.", self.SHARD_STATE_PREFIX] + \
+                [prefix for check in self.checks for prefix in check.stored_prefixes]
+            for results_object in [obj for prefix in prefixes for obj in self.ceph.list_syncpool_objects(prefix)]:
                 logger.info("Deleting results object: %s", results_object)
                 self.ceph.remove_syncpool_object(results_object)
         else:
@@ -215,8 +212,8 @@ class StateStoreMixin:
                         logger.info("Results object found, deleting: %s", results_object)
                         self.ceph.remove_syncpool_object(results_object)
                     self.ceph.remove_syncpool_object(self.shard_state_object(bucket_name))
-                # The repeated data checks ( and 5.7 / 5.8 checks ) belong to these results
-                for prefix in () if keep_checks else (self.CHECKS_OBJECT_PREFIX, self.LEGACY_CHECKS_OBJECT_PREFIX):
+                # The checks' own objects ( e.g. the repeated data checks ) belong to these results
+                for prefix in [prefix for check in self.checks if check not in keep for prefix in check.stored_prefixes]:
                     checks_object = f"{prefix}{bucket_name}"
                     if self.ceph.stat_syncpool_object(checks_object):
                         logger.info("Deleting checks object: %s", checks_object)
@@ -229,6 +226,14 @@ class StateStoreMixin:
         else:
             logger.info("Deleting bucket keys from %s", self.RESULTS_OBJECT_NAME)
             self.ceph.remove_syncpool_omap_keys(self.RESULTS_OBJECT_NAME,bucket_list)
+
+    def require_results(self) -> None:
+        """Exit unless the sync and results objects exist ( for -g, -x and --promexport )."""
+        for obj in [self.SYNC_OBJECT_NAME, self.RESULTS_OBJECT_NAME]:
+            if not self.ceph.stat_syncpool_object(obj):
+                logger.critical("Sync / Results object not found: %s.  Exiting", obj)
+                sys.exit(1)
+            logger.debug("Found primary sync / results object: %s", obj)
 
     def results_object_name(self, bucket_name: str, idx: int) -> str:
         """The name of a bucket's idx'th results object ( from 1 )."""
@@ -282,15 +287,12 @@ class StateStoreMixin:
     def upgrade_bucket_meta(self, meta: Dict) -> bool:
         """
         Bring a bucket's sync state up to META_VERSION ( in place ); True if it changed.
-        Before 6.1 a scan's end_time was also its repeated data check's, if it made
-        one ( it then stored repeat_period ).
+        Each check upgrades its own fields ( see Check.upgrade_state ).
         """
         if not meta or meta.get("meta_version", 1) >= self.META_VERSION:
             return False
-        if "repeat_scan_time" not in meta:
-            checked = "repeat_period" in meta and meta.get("end_time", 0)
-            meta["repeat_scan_time"] = meta["end_time"] if checked else 0
-            meta["repeat_match"] = meta.get("match", "") if checked else ""
+        for check in self.checks:
+            check.upgrade_state(meta)
         meta["meta_version"] = self.META_VERSION
         return True
 
@@ -399,22 +401,3 @@ class StateStoreMixin:
             self.gap_header_data = None
 
         return bucket_gap_results
-
-    def store_checks(self, bucket_name: str, records: List[Dict]) -> None:
-        """
-        Store repeated data check records in repeat-checks.<bucket>, keyed by object name.
-        They are removed with the bucket's results ( e.g. when it is rescanned ).
-        """
-        if records:
-            now = round(time.time(), 3)
-            for rec in records:
-                rec["checked"] = now
-            self.ceph.write_syncpool_omap_multi(f"{self.CHECKS_OBJECT_PREFIX}{bucket_name}",
-                                                {rec["key"]: rec for rec in records})
-
-    def read_checks(self, bucket_name: str) -> Dict[str, Dict]:
-        """The stored repeated data check records of a bucket, by object name."""
-        checks_object = f"{self.CHECKS_OBJECT_PREFIX}{bucket_name}"
-        if not self.ceph.stat_syncpool_object(checks_object):
-            return {}
-        return {k: v for k, v in self.ceph.read_syncpool_omap_vals(checks_object).items() if isinstance(v, dict)}

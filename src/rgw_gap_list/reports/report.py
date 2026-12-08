@@ -5,7 +5,6 @@
 import json
 import sys
 from datetime import datetime
-from collections import defaultdict
 from typing import Dict, Optional
 
 from ..util import logger
@@ -31,14 +30,10 @@ class ReportMixin:
 
         running_hosts = self.get_other_running_hosts()
         bucket_state = self.get_buckets_state()
-        # What became of the repeated data checked ( see RepeatedDataRepairer ), e.g. repaired: 2
         for bucket_name, data in bucket_state.items():
-            if isinstance(data, dict) and data.get('repeat_count'):
-                outcomes = defaultdict(int)
-                for rec in self.read_checks(bucket_name).values():
-                    outcomes[self.check_outcome(rec)] += 1
-                if outcomes:
-                    data['repeat_checks'] = dict(outcomes)
+            if isinstance(data, dict):
+                for check in self.checks:
+                    check.report_annotate(bucket_name, data)
             if isinstance(data, dict) and data.get('shard_run') and not data.get('end_time'):
                 data['index_shards'] = self.shard_run_progress(bucket_name, data['shard_run'])
         if self.json:
@@ -61,7 +56,8 @@ class ReportMixin:
                         print(f"    PID: {pid}, {where}, "
                               f"User Objects: {status.get('bucket_objects_processed',0)}/{status.get('bucket_object_count',0)} ({pct_complete:0.1f}%), "
                               f"Rados Count: {status['rados_obj_count']}, QD: {status['queue_size']}, "
-                              f"Rate: {status.get('objects_per_sec', 0):.1f} obj/s, Gap Count: {status['gap_count']}, "
+                              f"Rate: {status.get('objects_per_sec', 0):.1f} obj/s, "
+                              + "".join(f"{field}, " for check in self.checks for field in check.host_fields(status)) +
                               f"Bucket Counter: {status['bucket_counter']}, Last Updated: {dt}")
                         host_processed += status['bucket_counter']
                         total_processed += status['bucket_counter']
@@ -79,16 +75,8 @@ class ReportMixin:
                         hum = self.seconds_to_human(data.get('total_time_secs',0))
                         scope = f" (prefix: '{data['match']}')" if data.get('match') else ""
                         rate = f" ({data['objects_per_sec']:.1f} obj/s)" if 'objects_per_sec' in data else ""
-                        repeat = ""
-                        if 'repeat_checked' in data:   # Scanned with --check-repeat
-                            repeat = f", {data.get('repeat_count', 0)} repeated data"
-                            if data.get('repeat_checks'):
-                                repeat += " (" + ", ".join(f"{n} {k}" for k, n in sorted(data['repeat_checks'].items())) + ")"
-                            repeat += f" of {data['repeat_checked']} checked"
-                            if data.get('repeat_unchecked'):
-                                repeat += f" ({data['repeat_unchecked']} unchecked)"
-                        output_line += (f"Last Scan Completed: {dt} in {hum}{rate}, found {data.get('bucket_objects_with_gaps',0)} S3 / "
-                                        f"{data.get('gap_count',0)} rados gaps{repeat}{scope}.")
+                        found = "".join(check.report_found(data) for check in self.checks)
+                        output_line += f"Last Scan Completed: {dt} in {hum}{rate}, {found}{scope}."
                     elif data.get('start_time',0):
                         dt = datetime.fromtimestamp(data['start_time']).strftime('%Y-%m-%d %H:%M:%S')
                         state = "never completed, process not running"
@@ -101,25 +89,10 @@ class ReportMixin:
                             state = (f"index shards: {shards['done']}/{shards['total']} done, {shards['scanning']} scanning, "
                                      f"{shards['failed']} failed" + (f"; {state}" if data.get('error') else ""))
                         output_line += f"Scan Started: {dt} ({state})"
-                    output_line += self.repeat_check_status(data, running_hosts)
+                    output_line += "".join(check.report_status(data, running_hosts) for check in self.checks)
                     print(output_line)
             else:
                 print("  No bucket state available.")
-
-    def repeat_check_status(self, data: Dict, running_hosts: Dict) -> str:
-        """For -r: when a bucket was last checked for repeated data, and any check in progress or failed."""
-        status = ""
-        done = data.get("repeat_scan_time", 0)
-        if done:
-            status = f" Repeated data checked: {self.format_time(done)}."
-        if data.get("repeat_error"):
-            status += f" Repeated data check FAILED: {data['repeat_error']}."
-        elif data.get("repeat_start_time", 0) > done and data.get("end_time", 0):
-            # A repeated data check alone ( the gap scan's state is shown above )
-            active = data.get("hostname") in running_hosts and str(data.get("pid")) in running_hosts[data["hostname"]]
-            state = f"active on host {data['hostname']} (pid: {data['pid']})" if active else "never completed"
-            status += f" Repeated data check started: {self.format_time(data['repeat_start_time'])} ({state})."
-        return status
 
     def shard_run_progress(self, bucket_name: str, run_id: str) -> Optional[Dict]:
         """How far a bucket's index shard run is: shards done, scanning ( recently updated ), failed, of total."""

@@ -109,8 +109,8 @@ class ShardRunMixin:
                 return
             # The run's checks ( a process joining a run makes the checks it was started
             # for ), and at its end the bucket's totals
-            scan = self.current_scan = BucketScan(self, bucket_name, run.get("do_gaps", True),
-                                                  run.get("do_repeat", self.repeat_checker is not None))
+            scan = self.current_scan = BucketScan(self, bucket_name,
+                                                  [check.name for check in self.checks if check.in_run(run)])
             scan.bucket_object_count = run.get("bucket_object_count", 0)
             self.count_scan(scan)
             self.scan_index_shards(scan, bucket_name, run)
@@ -144,11 +144,10 @@ class ShardRunMixin:
             if not self.get_bucket_meta(bucket_name):
                 # The run outlived the bucket's sync state ( e.g. -d ): it can't be finished
                 reason = "the bucket's sync state is missing"
-            elif run.get("do_repeat") and (self.repeat_checker is None
-                                           or run.get("repeat_period") != self.repeat_checker.period):
-                # Its repeated data check can't be made here: leave the run to its processes
-                logger.info("Bucket %s is being scanned with --check-repeat ( period %s ) by other processes.  Skipping.",
-                            bucket_name, run.get("repeat_period"))
+            elif self.run_not_joined(run):
+                # A check of the run can't be made here: leave the run to its processes
+                logger.info("Bucket %s is being scanned with %s by other processes.  Skipping.",
+                            bucket_name, self.run_not_joined(run))
                 self.run_counts["skipped: being scanned by another process"] += 1
                 return None
             else:
@@ -157,37 +156,45 @@ class ShardRunMixin:
                 return run
 
         # Re-check under the run lock: another process may have just finished it
-        plan = self.bucket_scan_plan(bucket_name)
-        if not any(plan):
-            self.run_counts["skipped: recently scanned"] += 1
+        scan = self.planned_scan(bucket_name)
+        if scan is None:
             return None
-        scan = self.current_scan = BucketScan(self, bucket_name, *plan)
         logger.info("Starting an index shard run of %s ( %i shards, %s ): %s", bucket_name, num_shards,
-                    "gaps and repeated data" if scan.do_gaps and scan.repeat_on()
-                    else "gaps" if scan.do_gaps else "repeated data", reason)
+                    " and ".join(bc.check.title for bc in scan.made_checks()), reason)
         scan.bucket_object_count = num_objects
         self.start_bucket(scan, bucket_name, self.match)   # Removes the old results, run and checks ( keeping any carried over )
         # Results carried over ( those of the check this run doesn't make ) go in plain
         # results.<bucket>.<n> objects, read before the shards' ( see shard_results_objects )
         if scan.results:
             scan.write_result_object(False)
-        carry = {"obj_count": scan.bucket_gap_results_obj_count, "gap_count": scan.bucket_gap_count,
-                 "objects_with_gaps": scan.bucket_objects_with_gaps, "repeat_count": scan.bucket_repeat_count}
+        carry = {"obj_count": scan.results_obj_count}
+        for bc in scan.checks.values():
+            carry.update({name: getattr(bc, count) for count, name in bc.CARRY.items()})
         run = {"run_id": f"{int(now * 1000):x}{random.randrange(1 << 16):04x}", "num_shards": num_shards,
                "marker": marker, "match": self.match, "start_time": now, "end_time": 0,
-               "bucket_object_count": num_objects, "hostname": self.MYHOST, "pid": self.MYPID,
-               "do_gaps": scan.do_gaps, "do_repeat": scan.repeat_on(),
-               "repeat_period": scan.repeat_checker.period if scan.repeat_on() else None, "carry": carry}
+               "bucket_object_count": num_objects, "hostname": self.MYHOST, "pid": self.MYPID}
+        for bc in scan.checks.values():
+            run[f"do_{bc.check.name}"] = bc.made
+            run.update(bc.check.run_info(bc.made))
+        run["carry"] = carry
         self.ceph.write_syncpool_omap(self.shard_state_object(bucket_name), "run", json.dumps(run))
         self.update_bucket(bucket_name, {"bucket_object_count": num_objects, "shard_run": run["run_id"],
                                          "num_shards": num_shards})
-        self.record_results_count(bucket_name, {"results_obj_count": carry["obj_count"], "gap_count": carry["gap_count"],
-                                                "repeat_count": carry["repeat_count"], "latest_scan": now,
-                                                "shard_run": run["run_id"], "num_shards": num_shards,
+        self.record_results_count(bucket_name, {"results_obj_count": carry["obj_count"],
+                                                **{count: carry[bc.CARRY[count]] for bc in scan.checks.values()
+                                                   for count in bc.RESULT_COUNTS},
+                                                "latest_scan": now, "shard_run": run["run_id"], "num_shards": num_shards,
                                                 "carry_obj_count": carry["obj_count"]})
         if num_objects == 0 and not self.match:
             logger.debug("Bucket %s has zero objects: its index shards are still listed.", bucket_name)
         return run
+
+    def run_not_joined(self, run: Dict) -> Optional[str]:
+        """None if this process can make every check of an index shard run, else how the run makes one it can't."""
+        for check in self.checks:
+            if run.get(f"do_{check.name}") and check.joins(run) is not None:
+                return check.joins(run)
+        return None
 
     def run_is_current(self, bucket_name: str, run_id: str) -> bool:
         """Whether run_id is still the bucket's index shard run."""
@@ -282,7 +289,7 @@ class ShardRunMixin:
             state["results_obj_count"] = stats["results_obj_count"]
             self.write_shard_state(bucket_name, run_id, shard, state)
 
-        worker = BucketScan(self, bucket_name, run_scan.do_gaps, run_scan.do_repeat,
+        worker = BucketScan(self, bucket_name, [bc.check.name for bc in run_scan.made_checks()],
                             results_object_name=lambda idx: self.shard_results_object(bucket_name, run_id, shard, idx),
                             record_results_count=record_results_count,
                             false_gap_checks=False)   # The listing has no false gaps
@@ -307,25 +314,24 @@ class ShardRunMixin:
 
         end = round(time.time(), 3)
         state.update({"state": "failed" if errors else "done", "end_time": end, "rados_obj_count": count,
-                             "gap_count": worker.bucket_gap_count,
-                             "bucket_objects_processed": worker.bucket_objects_processed,
-                             "bucket_objects_with_gaps": worker.bucket_objects_with_gaps,
-                             "s3_objects": lister.stats.get("S3 objects", 0),
-                             "incomplete_uploads": lister.stats.get("incomplete uploads", 0),
-                             **worker.repeat_stats()})
+                      "bucket_objects_processed": worker.bucket_objects_processed,
+                      "s3_objects": lister.stats.get("S3 objects", 0),
+                      "incomplete_uploads": lister.stats.get("incomplete uploads", 0)})
+        for bc in worker.checks.values():
+            state.update(bc.shard_state())
         if errors:
             state["error"] = "; ".join(errors)
             logger.error("Scan of index shard %i of %s failed: %s", shard, bucket_name, state["error"])
             self.run_counts["failed index shards"] += 1   # Even if another process finishes the bucket ( see exit_status )
         if self.run_is_current(bucket_name, run_id):
             self.write_shard_state(bucket_name, run_id, shard, state)
-            worker.queue_repairs(bucket_name)
+            worker.after()
         else:
             # A new run started meanwhile ( and removed this run's results ): don't leave any behind
             logger.info("The index shard run of %s changed: discarding the results of index shard %i", bucket_name, shard)
             self.delete_shard_results(bucket_name, run_id, shard, int(state.get("results_obj_count", 0)))
         logger.info("Index shard %i of %s: %i RADOS objects, %i gap(s) in %.1fs", shard, bucket_name, count,
-                    worker.bucket_gap_count, end - start)
+                    worker.counts().get("gap_count", 0), end - start)
 
     def finish_shard_run(self, scan: BucketScan, bucket_name: str, run: Dict) -> None:
         """
@@ -347,31 +353,27 @@ class ShardRunMixin:
                     return
                 self.release_lock(lock_object)
         totals: Dict[str, int] = defaultdict(int)
+        fields = ["rados_obj_count", "bucket_objects_processed", "results_obj_count"] + \
+            [count for bc in scan.checks.values() for count in bc.COUNTS]
         for state in shards.values():
-            for field in ("rados_obj_count", "gap_count", "bucket_objects_processed", "bucket_objects_with_gaps",
-                          "results_obj_count", "repeat_count", "repeat_checked", "repeat_unchecked"):
+            for field in fields:
                 totals[field] += int(state.get(field, 0) or 0)
         carry = current.get("carry", {})   # Results carried over from the last scan ( see join_shard_run )
         totals["results_obj_count"] += carry.get("obj_count", 0)
-        totals["gap_count"] += carry.get("gap_count", 0)
-        totals["bucket_objects_with_gaps"] += carry.get("objects_with_gaps", 0)
-        totals["repeat_count"] += carry.get("repeat_count", 0)
+        for bc in scan.checks.values():
+            for count, name in bc.CARRY.items():
+                totals[count] += carry.get(name, 0)
+            bc.set_counts(totals)
         scan.bucket_object_count = current.get("bucket_object_count", 0)
-        scan.bucket_gap_count = totals["gap_count"]
         scan.bucket_objects_processed = totals["bucket_objects_processed"]
-        scan.bucket_objects_with_gaps = totals["bucket_objects_with_gaps"]
-        scan.bucket_repeat_count = totals["repeat_count"]
-        scan.bucket_repeat_checked = totals["repeat_checked"]
-        scan.bucket_repeat_unchecked = totals["repeat_unchecked"]
         now = round(time.time(), 3)
         total_time = now - current["start_time"]
-        prefix = "" if scan.do_gaps else "repeat_"   # A repeated data check alone keeps the gap scan's
-        self.update_bucket(bucket_name, {f"{prefix}total_time_secs": round(total_time, 3),
-                                         "shards_done": num_shards - len(unfinished),
-                                         f"{prefix}objects_per_sec": round(totals["rados_obj_count"] / total_time, 1)
-                                                                     if total_time > 0 else 0.0})
+        self.update_scan_rate(scan, bucket_name, total_time,
+                              round(totals["rados_obj_count"] / total_time, 1) if total_time > 0 else 0.0)
+        self.update_bucket(bucket_name, {"shards_done": num_shards - len(unfinished)})
         self.record_results_count(bucket_name, {"results_obj_count": totals["results_obj_count"],
-                                                "gap_count": totals["gap_count"], "repeat_count": totals["repeat_count"],
+                                                **{count: totals[count] for bc in scan.checks.values()
+                                                   for count in bc.RESULT_COUNTS},
                                                 "latest_scan": now, "shard_run": current["run_id"],
                                                 "num_shards": num_shards, "carry_obj_count": carry.get("obj_count", 0)})
         if unfinished:
@@ -385,7 +387,7 @@ class ShardRunMixin:
         current["end_time"] = now
         self.ceph.write_syncpool_omap(self.shard_state_object(bucket_name), "run", json.dumps(current))
         logger.info("Index shard run %s of %s finished: %i RADOS objects, %i gap(s)", current["run_id"], bucket_name,
-                    totals["rados_obj_count"], totals["gap_count"])
+                    totals["rados_obj_count"], totals.get("gap_count", 0))
 
     def shard_results_objects(self, bucket_name: str, header: Dict) -> List[str]:
         """The results objects of a bucket's index shard run, in shard order."""

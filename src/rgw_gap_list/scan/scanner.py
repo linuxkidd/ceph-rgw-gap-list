@@ -8,8 +8,7 @@ from collections import defaultdict
 from typing import List, Dict, Optional
 
 from ..ceph.connection import CephClusterConnection
-from ..checks.gaps import GapCheckMixin
-from ..checks.repeat.scan import RepeatScanMixin
+from ..checks import Check, new_checks
 from ..listing.index_shard import IndexShardLister
 from ..reports.gap_list import GapListMixin
 from ..reports.prometheus import PrometheusMixin
@@ -22,17 +21,25 @@ from ..state.coordination import CoordinationMixin
 from ..state.store import StateStoreMixin
 
 
-class CephGapScanner(BucketLifecycleMixin, GapCheckMixin, RepeatScanMixin, ShardRunMixin, SchedulerMixin,
+class CephGapScanner(BucketLifecycleMixin, ShardRunMixin, SchedulerMixin,
                      StateStoreMixin, CoordinationMixin, GapListMixin, ReportMixin, PrometheusMixin):
     """
     A class to handle scanning and validating data consistency between the RADOS Gateway bucket index
-    and the backing data pools.  Specifically, it checks that all RADOS objects referenced in the
-    bucket index exist in RADOS.
+    and the backing data pools.  What it checks of each bucket's objects are its checks
+    ( see checks/base.py ): that every RADOS object RGW's manifests name exists ( gaps ),
+    and with --check-repeat that the data isn't repeated ( issue #16 ).
+
+    Args:
+        localceph (CephClusterConnection): The cluster
+        checks (List[Check]): The checks, configured ( see Check.configure ); default:
+            each check as it is before configure ( the gap check only )
     """
     # Its methods are in the mixins, by job: see each module
 
-    def __init__(self, localceph: CephClusterConnection) -> None:
-        self.repeat_checker: Optional["RepeatChecker"] = None   # Set by --check-repeat
+    def __init__(self, localceph: CephClusterConnection, checks: Optional[List[Check]] = None) -> None:
+        self.checks: List[Check] = new_checks() if checks is None else list(checks)
+        for check in self.checks:
+            check.bind(self)
         self.current_scan: Optional[BucketScan] = None   # The current bucket's scan, for the heartbeat's counts
         self.ceph = localceph
         self.gap_header_data = None
@@ -45,12 +52,6 @@ class CephGapScanner(BucketLifecycleMixin, GapCheckMixin, RepeatScanMixin, Shard
         self.total_bucket_count = 0
 
         self.startup_lock_renewed = None        # Last renewal time while held, else None
-
-        # Repeated data checks / repairs ( see RepeatedDataRepairer ): with -x, run by
-        # generate_gap_list; while scanning, by a thread fed one batch per bucket.
-        self.repairer = None
-        self.repair_queue = None
-        self.repair_thread = None
 
         # Last reported progress, re-published by the heartbeat thread
         self.current_bucket = ''
@@ -72,6 +73,13 @@ class CephGapScanner(BucketLifecycleMixin, GapCheckMixin, RepeatScanMixin, Shard
         self.sync_state_lock = threading.Lock()
         self.heartbeat_stop = threading.Event()
         self.heartbeat_thread = None
+
+    def check(self, name: str) -> Check:
+        """The check of that name."""
+        for check in self.checks:
+            if check.name == name:
+                return check
+        raise KeyError(name)
 
     def __enter__(self):
         """

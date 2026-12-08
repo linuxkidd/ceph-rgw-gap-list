@@ -34,37 +34,27 @@ class SchedulerMixin:
         """
         return any(self.bucket_scan_plan(bucket_name))
 
-    def bucket_scan_plan(self, bucket_name: str, meta: Optional[Dict] = None) -> Tuple[bool, bool]:
+    def bucket_scan_plan(self, bucket_name: str, meta: Optional[Dict] = None) -> Tuple[str, ...]:
         """
-        Which checks a bucket is due, from its sync state: ( gap scan, repeated data
-        check ).  Each is due if it never completed, completed more than the maximum
-        age ago, or covered a narrower -m prefix.  A repeated data check is due only
-        with --check-repeat, and also if it was made with another period.
+        Which checks a bucket is due, from its sync state: each enabled check is due
+        if it never completed, completed more than the maximum age ago, or covered a
+        narrower -m prefix, or for a reason of its own ( see Check.due ).
 
         Args:
             bucket_name (str): Name of the bucket
             meta (Dict): Its sync state, if already read
 
         Returns:
-            Tuple[bool, bool]: ( gap scan due, repeated data check due )
+            Tuple[str, ...]: The names of the checks due, in order ( empty: none )
         """
         if meta is None:
             meta = self.get_bucket_meta(bucket_name)
-        want_repeat = self.repeat_checker is not None
+        enabled = [check for check in self.checks if check.enabled]
         if not meta:
-            return True, want_repeat
+            return tuple(check.name for check in enabled)
         meta = dict(meta)
         self.upgrade_bucket_meta(meta)
-        gaps = self.check_due(bucket_name, "gap scan", meta.get("end_time", 0), meta.get("match", ""))
-        repeat = False
-        if want_repeat:
-            repeat = self.check_due(bucket_name, "repeated data check", meta.get("repeat_scan_time", 0),
-                                    meta.get("repeat_match", ""))
-            if not repeat and meta.get("repeat_period") != self.repeat_checker.period:
-                logger.info("Bucket %s: last repeated data check used a period of %s, not %i.  Processing again.",
-                            bucket_name, meta.get("repeat_period"), self.repeat_checker.period)
-                repeat = True
-        return gaps, repeat
+        return tuple(check.name for check in enabled if check.due(bucket_name, meta))
 
     def check_due(self, bucket_name: str, what: str, completed: float, scanned_match: str) -> bool:
         """Whether a check last completed at completed ( 0: never ) for prefix scanned_match is due."""
@@ -127,18 +117,28 @@ class SchedulerMixin:
         try:
             # Re-check under the lock: another process may have finished this bucket
             # between our first check and our taking the lock.
-            plan = self.bucket_scan_plan(bucket_name)
-            if not any(plan):
-                self.run_counts["skipped: recently scanned"] += 1
+            scan = self.planned_scan(bucket_name)
+            if scan is None:
                 return None
-            scan = self.current_scan = BucketScan(self, bucket_name, *plan)
             self.count_scan(scan)
             self.scan_bucket(scan, bucket_name)
-            scan.queue_repairs(bucket_name)
+            scan.after()
         finally:
             self.release_bucket_lock(bucket_name)
 
         return None
+
+    def planned_scan(self, bucket_name: str) -> Optional[BucketScan]:
+        """
+        The bucket's scan, of the checks it is due now ( read again: another process may
+        have just scanned it ), as the current scan; None, counted as skipped, if none.
+        """
+        plan = self.bucket_scan_plan(bucket_name)
+        if not plan:
+            self.run_counts["skipped: recently scanned"] += 1
+            return None
+        self.current_scan = BucketScan(self, bucket_name, plan)
+        return self.current_scan
 
     def read_bucket_stats(self, bucket_name: str) -> Optional[Dict]:
         """'radosgw-admin bucket stats' of a bucket, or None ( logged ) if it fails."""
@@ -333,12 +333,7 @@ class SchedulerMixin:
 
     def count_scan(self, scan: BucketScan) -> None:
         """Count a bucket scan, by the checks it makes, for the run summary."""
-        if scan.do_gaps and scan.repeat_on():
-            self.run_counts["scanned: gaps and repeated data"] += 1
-        elif scan.do_gaps:
-            self.run_counts["scanned: gaps"] += 1
-        else:
-            self.run_counts["scanned: repeated data"] += 1
+        self.run_counts["scanned: " + " and ".join(bc.check.title for bc in scan.made_checks())] += 1
 
     def report_run(self) -> None:
         """Log how many buckets this run scanned ( by checks made ) and skipped ( by reason )."""
@@ -357,16 +352,11 @@ class SchedulerMixin:
             line += f", {counts['metadata upgraded']} bucket sync state(s) upgraded"
         logger.critical(line)
 
-    def report_repairs(self) -> None:
-        """After the scan's repairs ( --repair ) are done: log any that failed."""
-        if self.run_counts.get("check errors"):
-            logger.critical("%i repeated data check(s) or repair(s) failed: see '-g'", self.run_counts["check errors"])
-
     def exit_status(self) -> int:
         """
         The process's exit status: 1 if a bucket's scan or an index shard's scan
-        failed, a stored result could not be verified ( -x ), or a repeated data check
-        or repair failed; else 0.
+        failed, a stored result could not be verified ( -x ), or a check's own work
+        failed ( e.g. a repeated data check or repair: "check errors" ); else 0.
         """
         counts = self.run_counts
         return 1 if counts.get("failed") or counts.get("failed index shards") or counts.get("verify errors") \

@@ -270,15 +270,17 @@ class CoordinationMixin:
         Callers must hold sync_state_lock.
         """
         scan = self.current_scan   # The current bucket's counts ( none between buckets )
-        counts = {k: getattr(scan, k, 0) for k in ("bucket_object_count", "bucket_objects_processed",
-                                                    "bucket_objects_with_gaps", "bucket_gap_count",
-                                                    "bucket_gap_results_obj_count")}
-        sync_state = { "epoch": round(time.time(),3), "current_bucket": self.current_bucket, "bucket_object_count": counts["bucket_object_count"],
-                        "bucket_objects_processed": counts["bucket_objects_processed"], "rados_obj_count": self.current_rados_obj_count,
-                        "bucket_objects_with_gaps": counts["bucket_objects_with_gaps"], "gap_count": counts["bucket_gap_count"],
+        check_counts = {count: 0 for check in self.checks for count in check.bucket_check_class.COUNTS}
+        if scan is not None:
+            check_counts.update(scan.counts())
+        sync_state = { "epoch": round(time.time(),3), "current_bucket": self.current_bucket,
+                        "bucket_object_count": getattr(scan, "bucket_object_count", 0),
+                        "bucket_objects_processed": getattr(scan, "bucket_objects_processed", 0),
+                        "rados_obj_count": self.current_rados_obj_count, **check_counts,
                         "bucket_counter": self.processed_bucket_count, "queue_size": self.current_qsize,
                         "objects_per_sec": round(self.current_rate, 1),
-                        "total_buckets": self.total_bucket_count, "bucket_gap_results_obj_count": counts["bucket_gap_results_obj_count"],
+                        "total_buckets": self.total_bucket_count,
+                        "bucket_gap_results_obj_count": getattr(scan, "results_obj_count", 0),
                         "current_shards": sorted(p.shard for p in self.active_scans if p.shard is not None) }
         self.ceph.write_syncpool_omap(self.SYNC_OBJECT_NAME, f"{self.MYHOST}.{self.MYPID}" , json.dumps(sync_state))
 

@@ -12,8 +12,8 @@ import time
 from typing import Callable, Iterable, Iterator, List, Dict, Optional, Tuple
 
 from ..ceph.names import head_locator, is_head_object, split_object_key
+from ..checks.base import BucketCheck
 from ..listing.radoslist import RADOSLIST_FS, iter_radoslist
-from ..checks.repeat.checker import RepeatChecker
 from .inflight import InflightTracker, ScanProgress
 from ..util import logger
 
@@ -21,11 +21,14 @@ from ..util import logger
 class BucketScan:
     """
     One scan of a bucket, or of one of its index shards: its counts and results, and
-    the stat of each of its RADOS objects ( check_rados_objects ), which records gaps
-    and hands objects to the repeated data check.  The process's scanner
+    the stat of each of its RADOS objects ( check_rados_objects ), whose outcome goes
+    to the checks it makes ( see checks/base.py ).  The process's scanner
     ( CephGapScanner ) makes it, and holds what the process's scans share: the
-    connection, the stat limit and the heartbeat's progress, the repeated data
-    checker and repair thread, and the false gap check.
+    connection, the stat limit and the heartbeat's progress, and the checks.
+
+    Each check has its part of the scan ( a BucketCheck, in self.checks ): one the
+    scan makes records what it finds; one it doesn't only keeps its stored results
+    ( see BucketLifecycleMixin.start_bucket ).
 
     A bucket's results go in results.<bucket>.<n> ( see StateStoreMixin ), an index
     shard's in objects of its own ( see ShardRunMixin.scan_index_shard ):
@@ -34,146 +37,118 @@ class BucketScan:
     Args:
         scanner: The process's scanner
         bucket_name (str): The bucket
-        do_gaps (bool): The scan records gaps ( see SchedulerMixin.bucket_scan_plan )
-        do_repeat (bool): ... and, with --check-repeat, checks for repeated data
+        made: The names of the checks the scan makes ( see SchedulerMixin.bucket_scan_plan );
+            None: every enabled check
         results_object_name: Results object idx ( from 1 ) -> its name; default the bucket's
         record_results_count: Called with the counts after each results object is written;
-            default: stored in the bucket's sync state
+            default: stored in the bucket's results header
         false_gap_checks (bool): The listing may hold RADOS objects that never exist
-            ( 'bucket radoslist': see GapCheckMixin.false_gap_suspect )
+            ( 'bucket radoslist': see GapCheck.false_gap_suspect )
     """
 
-    def __init__(self, scanner, bucket_name: str, do_gaps: bool = True, do_repeat: bool = True,
+    RESULTS_OBJECT_SIZE = 1 << 22   # A results object is written once its results reach 4mb
+
+    def __init__(self, scanner, bucket_name: str, made: Optional[Iterable[str]] = None,
                  results_object_name: Optional[Callable[[int], str]] = None,
                  record_results_count: Optional[Callable[[Dict], None]] = None,
                  false_gap_checks: bool = True) -> None:
         self.scanner = scanner
         self.ceph = scanner.ceph
         self.bucket_name = bucket_name
-        self.do_gaps = do_gaps
-        self.do_repeat = do_repeat
-        self.repeat_checker: Optional[RepeatChecker] = scanner.repeat_checker   # Set by --check-repeat
+        if made is None:
+            made = [check.name for check in scanner.checks if check.enabled]
+        made = set(made)
+        self.checks: Dict[str, BucketCheck] = {
+            check.name: check.bucket_check(self, check.enabled and check.name in made) for check in scanner.checks}
         self.false_gap_checks = false_gap_checks
         self.results_object_name = results_object_name or (lambda idx: scanner.results_object_name(bucket_name, idx))
         self.record_results_count = record_results_count \
             or (lambda stats: scanner.record_results_count(bucket_name, stats))
-        self.bucket_gap_count = 0
-        self.bucket_gap_results_obj_count = 0
+        self.results_obj_count = 0
         self.bucket_object_count = 0
         self.bucket_objects_processed = 0
-        self.bucket_objects_with_gaps = 0
-        self.bucket_gap_objects = set()
-        self.bucket_repeat_count = 0       # S3 objects with repeated data ( see RepeatChecker )
-        self.bucket_repeat_checked = 0     # S3 objects whose data was checked for it
-        self.bucket_repeat_unchecked = 0   # S3 objects whose data could not be read
         self.bucket_stat_errors = 0
-        self.results_lock = threading.RLock()   # The resolver records gaps, RepeatChecker workers repeated data
+        self.results_lock = threading.RLock()   # Checks record results from the resolver and their own threads
         self.results = {}
         self.results_size = len(json.dumps(self.results))  # Serialized size of self.results, kept up to date
-        self.suspect_gaps: List[Tuple[str, str]] = []   # See check_aio_result
-        self.repair_pending = []   # Repeated data found, queued for the repair thread when the scan ends
 
-    def repeat_on(self) -> bool:
-        """Whether this bucket's scan checks for repeated data."""
-        return self.repeat_checker is not None and self.do_repeat
+    # ---------------------------------------------------------------- its checks
 
-    def repeat_stats(self) -> Dict:
-        """The bucket's repeated data counts, for its sync state ( none unless --check-repeat )."""
-        if not self.repeat_on():
-            return {}
-        return {"repeat_count": self.bucket_repeat_count, "repeat_checked": self.bucket_repeat_checked,
-                "repeat_unchecked": self.bucket_repeat_unchecked, "repeat_period": self.repeat_checker.period}
+    def made_checks(self) -> List[BucketCheck]:
+        """The parts of the checks this scan makes, in order."""
+        return [bc for bc in self.checks.values() if bc.made]
 
-    def reset_repeat_stats(self) -> None:
-        """Zero the bucket's repeated data counts."""
-        self.bucket_repeat_count = 0
-        self.bucket_repeat_checked = 0
-        self.bucket_repeat_unchecked = 0
+    def makes(self, name: str) -> bool:
+        """Whether this scan makes a check."""
+        return name in self.checks and self.checks[name].made
 
-    def add_result_entry(self, bucket_name: str = '', object_name: str = '', rados_object: str = '') -> None:
+    def primary(self) -> BucketCheck:
         """
-        Add a gap result entry to the results dictionary.
-
-        Args:
-            bucket_name (str): Name of the bucket being processed
-            object_name (str): Name of the S3 object with gaps
-            rados_object (str): Name of the missing RADOS object
+        The first check the scan makes: the bucket's own fields of its sync state
+        ( its object counts and scan rate ) are this check's.  The gap check's fields
+        are the bucket's; another check's are named with its state_prefix.
         """
-        if not self.do_gaps:
-            return   # Only checking for repeated data: the stored gaps are kept ( see start_bucket )
-        with self.results_lock:
-            self._add_result_entry(bucket_name, object_name, rados_object)
+        return self.made_checks()[0]
 
-    def _add_result_entry(self, bucket_name: str, object_name: str, rados_object: str,
-                          epoch: Optional[float] = None) -> None:
-        """add_result_entry, with results_lock held.  epoch: when it was found ( carried over results )."""
-        logger.debug("Adding gap for s3://%s/%s :: %s", bucket_name, object_name, rados_object)
-        if object_name not in self.bucket_gap_objects:
-            # Tracked per bucket (not per results object), so an S3 object whose gaps
-            # span a 4mb results object flush is only counted once.
-            self.bucket_gap_objects.add(object_name)
-            self.bucket_objects_with_gaps += 1
+    def counts(self) -> Dict[str, int]:
+        """Every check's counts, by name ( for the heartbeat )."""
+        return {count: value for bc in self.checks.values() for count, value in bc.counts().items()}
+
+    def after(self) -> None:
+        """The scan is recorded: each check hands on what it found ( e.g. for repair )."""
+        for bc in self.made_checks():
+            bc.after()
+
+    # ---------------------------------------------------------------- results
+
+    def _entry(self, object_name: str, epoch: Optional[float]) -> Dict:
+        """An S3 object's results entry, made if new; with results_lock held."""
         # self.results_size tracks len(json.dumps(self.results)) exactly as entries are
         # added: re-serializing the results for every gap cost milliseconds per gap
         # once they grew toward 4mb, slowing scans of buckets with many gaps.
         # ( json.dumps output is ASCII, so its length is its size in bytes. )
         if object_name not in self.results:
-            epoch = round(time.time(), 3) if epoch is None else epoch
-            self.results_size += (2 if self.results else 0) + len(json.dumps(object_name)) + 2 \
-                + len(json.dumps({"epoch": epoch, "missing_rados_objects": []}))
-            self.results[object_name]={ "epoch": epoch, "missing_rados_objects": [ ] }
-        missing = self.results[object_name]["missing_rados_objects"]
-        self.results_size += (2 if missing else 0) + len(json.dumps(rados_object))
-        missing.append(rados_object)
-        self.bucket_gap_count += 1
+            entry = {"epoch": round(time.time(), 3) if epoch is None else epoch}
+            for bc in self.checks.values():
+                if bc.check.empty_result is not None:
+                    entry[bc.check.result_key] = json.loads(json.dumps(bc.check.empty_result))
+            self.results_size += (2 if self.results else 0) + len(json.dumps(object_name)) + 2 + len(json.dumps(entry))
+            self.results[object_name] = entry
+        return self.results[object_name]
 
-        if self.results_size >= 1<<22: # 4mb
+    def _flush_if_full(self) -> None:
+        if self.results_size >= self.RESULTS_OBJECT_SIZE:
             self.write_result_object(False)
 
-    def add_repeat_entry(self, bucket_name: str, object_name: str, repeated: Dict) -> None:
+    def append_result(self, object_name: str, key: str, item, epoch: Optional[float] = None) -> None:
         """
-        Record an S3 object whose data repeats its first block ( see RepeatChecker ):
-        stored under "repeated_data" in the object's results entry, next to any
-        missing objects.
-
-        Args:
-            bucket_name (str): Name of the bucket being processed
-            object_name (str): Name of the S3 object, as 'bucket radoslist' lists it
-            repeated (Dict): rados_object, size, period, etag, md5, and tails if any
+        Append to the list under key in an S3 object's results entry ( the check's
+        empty_result must be [] ).  epoch: when it was found ( carried over results ).
         """
         with self.results_lock:
-            self._add_repeat_entry(bucket_name, object_name, repeated)
+            values = self._entry(object_name, epoch)[key]
+            self.results_size += (2 if values else 0) + len(json.dumps(item))
+            values.append(item)
+            self._flush_if_full()
 
-    def _add_repeat_entry(self, bucket_name: str, object_name: str, repeated: Dict, epoch: Optional[float] = None,
-                          new: bool = True) -> None:
-        """add_repeat_entry, with results_lock held.  new=False: carried over ( not queued for repair again )."""
-        logger.debug("Adding repeated data for s3://%s/%s :: %s", bucket_name, object_name, repeated)
-        if object_name not in self.results:
-            epoch = round(time.time(), 3) if epoch is None else epoch
-            self.results_size += (2 if self.results else 0) + len(json.dumps(object_name)) + 2 \
-                + len(json.dumps({"epoch": epoch, "missing_rados_objects": []}))
-            self.results[object_name] = { "epoch": epoch, "missing_rados_objects": [ ] }
-        entry = self.results[object_name]
-        if "repeated_data" in entry:   # Not expected ( one per S3 object ), but keep the size exact
-            self.results_size -= 2 + len(json.dumps("repeated_data")) + 2 + len(json.dumps(entry["repeated_data"]))
-        # The entry's dict is never empty, so the new key adds ', "repeated_data": {...}'
-        self.results_size += 2 + len(json.dumps("repeated_data")) + 2 + len(json.dumps(repeated))
-        entry["repeated_data"] = repeated
-        self.bucket_repeat_count += 1
-        if self.scanner.repair_queue is not None and new:
-            self.repair_pending.append((bucket_name, object_name, repeated))
+    def set_result(self, object_name: str, key: str, value, epoch: Optional[float] = None) -> None:
+        """Set key in an S3 object's results entry.  epoch: when it was found ( carried over results )."""
+        with self.results_lock:
+            entry = self._entry(object_name, epoch)
+            # The entry is never empty ( it has its epoch ), so a key adds ', "key": value'
+            if key in entry:
+                self.results_size -= 2 + len(json.dumps(key)) + 2 + len(json.dumps(entry[key]))
+            self.results_size += 2 + len(json.dumps(key)) + 2 + len(json.dumps(value))
+            entry[key] = value
+            self._flush_if_full()
 
-        if self.results_size >= 1<<22: # 4mb
-            self.write_result_object(False)
-
-    def restore_results(self, bucket_name: str, carried: Dict[str, Dict]) -> None:
+    def restore_results(self, carried: Dict[str, Dict]) -> None:
         """Add carried over results ( see read_kept_results ), counted as this scan's."""
         with self.results_lock:
             for object_name, entry in carried.items():
-                for rados_object in entry.get("missing_rados_objects", []):
-                    self._add_result_entry(bucket_name, object_name, rados_object, entry.get("epoch"))
-                if "repeated_data" in entry:
-                    self._add_repeat_entry(bucket_name, object_name, entry["repeated_data"], entry.get("epoch"), new=False)
+                for bc in self.checks.values():
+                    if not bc.made and entry.get(bc.check.result_key):
+                        bc.restore(object_name, entry[bc.check.result_key], entry.get("epoch"))
 
     def write_result_object(self, final: bool = False) -> None:
         """
@@ -188,9 +163,9 @@ class BucketScan:
     def _write_result_object(self, final: bool) -> None:
         """write_result_object, with results_lock held."""
         if len(self.results):
-            self.bucket_gap_results_obj_count += 1  # Increment first, so 0 means no objects in the bucket status omap.
+            self.results_obj_count += 1  # Increment first, so 0 means no objects in the bucket status omap.
             results_data = json.dumps(self.results)   # Serialized once for the size, the write and any error dump
-            results_object = self.results_object_name(self.bucket_gap_results_obj_count)
+            results_object = self.results_object_name(self.results_obj_count)
             logger.info("Writing result object %s of %i bytes", results_object, len(results_data))
             if not self.ceph.stat_syncpool_object(results_object):
                 self.ceph.write_syncpool_object_data(results_object,"")
@@ -201,23 +176,18 @@ class BucketScan:
                 logger.error("Failed to write results to %s: %s", results_object, e)
                 logger.critical("Dumping result here due to failure to write %s: %s", results_object, results_data)
             else:
-                bucket_statistics = { "results_obj_count": self.bucket_gap_results_obj_count, "gap_count": self.bucket_gap_count,
-                                      "repeat_count": self.bucket_repeat_count, "latest_scan": round(time.time(),3) }
+                bucket_statistics = {"results_obj_count": self.results_obj_count}
+                for bc in self.checks.values():
+                    bucket_statistics.update({count: getattr(bc, count) for count in bc.RESULT_COUNTS})
+                bucket_statistics["latest_scan"] = round(time.time(), 3)
                 self.record_results_count(bucket_statistics)
 
             self.results={}
             self.results_size = len(json.dumps(self.results))
             if final:
-                self.bucket_gap_results_obj_count = 0
+                self.results_obj_count = 0
         else:
-            self.bucket_gap_results_obj_count = 0
-
-    def queue_repairs(self, bucket_name: str) -> None:
-        """Hand the repeated data found in a bucket's scan to the repair thread."""
-        if self.scanner.repair_queue is not None and self.repair_pending:
-            logger.info("Queueing %i repeated data object(s) in %s for checking", len(self.repair_pending), bucket_name)
-            self.scanner.repair_queue.put((bucket_name, self.repair_pending))
-        self.repair_pending = []
+            self.results_obj_count = 0
 
     @staticmethod
     def wait_stat_ops(stat_ops: List) -> List[int]:
@@ -263,9 +233,8 @@ class BucketScan:
         - Only -ENOENT from every pool counts as a gap.  Any other error (EIO,
           ETIMEDOUT, EPERM, ...) is retried; if it persists, it is counted in
           bucket_stat_errors and the bucket scan is marked failed, not clean.
-        - A gap that may be one of the RADOS objects 'bucket radoslist' lists but
-          which never exist ( see false_gap_suspect ) is held in suspect_gaps,
-          checked when the bucket's stats are done.
+        - An object missing from every pool is handed to the checks the scan makes
+          ( see BucketCheck.on_missing: the gap check records it ).
 
         Args:
             op_obj (Dict): Operation object containing stat operation data
@@ -296,12 +265,9 @@ class BucketScan:
             if 0 in results:
                 return self.found_size(rados_object, locator)
 
-        if all(r == -errno.ENOENT for r in results) and self.false_gap_checks and self.do_gaps \
-                and self.scanner.false_gap_suspect(rados_object, op_obj['user_object'], op_obj.get('marker')):
-            self.suspect_gaps.append((op_obj['user_object'], rados_object))
-        elif all(r == -errno.ENOENT for r in results):
-            self.add_result_entry(bucket_name=op_obj['bucket'], object_name=op_obj['user_object'], rados_object=rados_object)
-            logger.debug("[NOT FOUND] s3://%s/%s MISSING %s", op_obj['bucket'], op_obj['user_object'], rados_object)
+        if all(r == -errno.ENOENT for r in results):
+            for bc in self.made_checks():
+                bc.on_missing(op_obj['user_object'], rados_object, op_obj.get('marker'))
         else:
             self.bucket_stat_errors += 1
             logger.error("Unable to stat s3://%s/%s rados object %s, results: %s.  Bucket scan will be marked failed.",
@@ -312,8 +278,9 @@ class BucketScan:
                             items: Iterable[Tuple[str, str, Optional[bool], Optional[str], bool]],
                             progress: "ScanProgress") -> int:
         """
-        Stat RADOS objects and record the missing ones as gaps ( and, with
-        --check-repeat, check the data of single-part objects ).  The RADOS objects
+        Stat RADOS objects, and hand the outcome to the checks the scan makes: each
+        missing one ( BucketCheck.on_missing ), and each S3 object's RADOS objects
+        and their sizes once all are in ( BucketCheck.on_group ).  The RADOS objects
         of an S3 object must come together, as 'bucket radoslist' lists them.
 
         Args:
@@ -335,19 +302,16 @@ class BucketScan:
         #   exists ( nearly always ) it just frees the slot; otherwise it hands the
         #   completion to the resolver.
         # - The resolver thread does everything that can block or touches results:
-        #   checking the remaining pools, retries, and recording gaps.  It is the only
-        #   thread of this scan that writes gaps.
+        #   checking the remaining pools, retries, and the checks' on_missing and
+        #   on_group.  It is the only thread of this scan that calls them.
         tracker = InflightTracker(None, parent=self.scanner.register_scan(progress))
-        repeat_waiter = InflightTracker(None)   # This scan's objects queued for the RepeatChecker
         unresolved = queue.SimpleQueue()
         bucket_rados_obj_count = 0
         last_user_object_processed = None
 
-        # Repeated data check ( --check-repeat ): each S3 object's RADOS objects come
-        # together, so they are grouped by S3 object name, and once every stat of a
-        # group has reported, a single-part object whose head is larger than the repeat
-        # period is handed to the RepeatChecker's threads ( see check_repeat_group ),
-        # which read its data.
+        # Each S3 object's RADOS objects come together, so they are grouped by S3
+        # object name, and once every stat of a group has reported, the group is
+        # handed to the checks ( e.g. the repeated data check reads its data ).
         group_lock = threading.Lock()
 
         def note_size(group: Optional[Dict], rados_object: str, size: Optional[int]) -> bool:
@@ -361,8 +325,6 @@ class BucketScan:
                     group["sizes"][rados_object] = size
                 group["pending"] -= 1
                 return group["pending"] == 0 and group["closed"]
-
-        self.suspect_gaps = []   # Written only by the resolver; see check_aio_result
 
         def make_callback(rados_object: str, user_object: str, group: Optional[Dict], locator: str):
             def on_stat(completion, size, _mtime) -> None:
@@ -380,7 +342,11 @@ class BucketScan:
             return on_stat
 
         def check_group(group: Dict) -> None:
-            self.check_repeat_group(bucket_name, group, repeat_waiter)
+            for bc in self.made_checks():
+                try:
+                    bc.on_group(group)
+                except Exception as e:  # pylint: disable=broad-exception-caught
+                    logger.error("Error checking s3://%s/%s for %s: %s", bucket_name, group["object"], bc.check.title, e)
 
         def resolver() -> None:
             while True:
@@ -388,10 +354,7 @@ class BucketScan:
                 if item is None:
                     break
                 if item[0] == "check":
-                    try:
-                        check_group(item[1])
-                    except Exception as e:  # pylint: disable=broad-exception-caught
-                        logger.error("Error checking s3://%s/%s for repeated data: %s", bucket_name, item[1]["object"], e)
+                    check_group(item[1])
                     continue
                 _, completion, rados_object, user_object, group, locator = item
                 try:
@@ -470,86 +433,16 @@ class BucketScan:
             tracker.wait_idle()
             unresolved.put(None)
             resolver_thread.join()
-            if self.repeat_checker is not None:
-                self.repeat_checker.wait(repeat_waiter)   # Every object handed over by the resolver checked and recorded
-            self.scanner.unregister_scan(progress)
             try:
-                self.resolve_suspect_gaps(bucket_name)
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                # Unconfirmed: keep them as gaps
-                logger.error("Error checking the possible false gaps of %s: %s", bucket_name, e)
-                for object_name, rados_object in self.suspect_gaps:
-                    self.add_result_entry(bucket_name=bucket_name, object_name=object_name, rados_object=rados_object)
-                self.suspect_gaps = []
+                for bc in self.made_checks():
+                    try:
+                        bc.finish()   # e.g. every object handed to the repeated data check recorded
+                    except Exception as e:  # pylint: disable=broad-exception-caught
+                        self.bucket_stat_errors += 1
+                        logger.error("Error finishing the %s check of %s: %s", bc.check.title, bucket_name, e)
+            finally:
+                self.scanner.unregister_scan(progress)
         return bucket_rados_obj_count
-
-    def resolve_suspect_gaps(self, bucket_name: str) -> None:
-        """Record the suspect gaps of a bucket's scan that are real ( see false_gaps )."""
-        if not self.suspect_gaps:
-            return
-        found = self.scanner.false_gaps(bucket_name, self.suspect_gaps)
-        for object_name, rados_object in self.suspect_gaps:
-            if (object_name, rados_object) in found:
-                logger.info("Not a gap: s3://%s/%s %s is %s", bucket_name, object_name, rados_object,
-                            found[(object_name, rados_object)])
-            else:
-                self.add_result_entry(bucket_name=bucket_name, object_name=object_name, rados_object=rados_object)
-        if found:
-            logger.info("%i RADOS object(s) listed by 'bucket radoslist' for s3://%s are not gaps", len(found), bucket_name)
-        self.suspect_gaps = []
-
-    def check_repeat_group(self, bucket_name: str, group: Dict, waiter: Optional[InflightTracker] = None) -> None:
-        """
-        With --check-repeat, hand one S3 object to the RepeatChecker once every stat
-        of its group has reported.  Called only from the resolver thread.
-
-        Only a single-part object whose head is larger than the repeat period can
-        hold repeated data in its head.  Multipart objects are not checked ( their
-        head holds no data ), nor groups without exactly one head of known size:
-        a missing head is a gap, and a versioned object's OLH ( no data ) is listed
-        on its own.
-
-        Args:
-            bucket_name (str): Name of the bucket being scanned
-            group (Dict): The S3 object's RADOS objects and their sizes
-            waiter (InflightTracker): Counts the scan's objects until checked
-        """
-        checker = self.repeat_checker
-        if checker is None or not self.do_repeat or group["multipart"] or len(group["heads"]) != 1:
-            return
-        head = group["heads"][0]
-        head_size = group["sizes"].get(head)
-        if head_size is None or head_size <= checker.period:
-            return
-        tails = sorted(group["tails"], key=RepeatChecker.stripe_number)
-        if any(t not in group["sizes"] for t in tails):
-            with self.results_lock:
-                self.bucket_repeat_unchecked += 1
-            logger.info("Unable to check s3://%s/%s for repeated data: a tail is missing or failed its stat",
-                        bucket_name, group["object"])
-            return
-        with self.results_lock:
-            self.bucket_repeat_checked += 1
-        item = {"bucket": bucket_name, "object": group["object"], "head": head, "size": head_size,
-                "locator": group.get("locator", ""),
-                "tails": [(t, group["sizes"][t]) for t in tails]}
-        checker.submit(item, self.record_repeat_check, waiter)
-
-    def record_repeat_check(self, item: Dict, result: Dict) -> None:
-        """Record the RepeatChecker's result for one S3 object ( runs on a checker thread )."""
-        if result["status"] == "repeated":
-            logger.debug("[REPEATED DATA] s3://%s/%s %s", item["bucket"], item["object"], result)
-            entry = {k: result[k] for k in ("rados_object", "size", "period", "etag", "md5")}
-            if item["tails"]:
-                entry["tails"] = [t for t, _ in item["tails"]]
-            self.add_repeat_entry(item["bucket"], item["object"], entry)
-        elif result["status"] == "error":
-            with self.results_lock:
-                self.bucket_repeat_unchecked += 1
-            logger.warning("Unable to check s3://%s/%s for repeated data: %s", item["bucket"], item["object"],
-                           result.get("detail"))
-        elif result["status"] == "changed":
-            logger.info("s3://%s/%s changed while being checked for repeated data", item["bucket"], item["object"])
 
 
 class BucketLifecycleMixin:
@@ -562,10 +455,14 @@ class BucketLifecycleMixin:
 
     def start_bucket(self, scan: BucketScan, bucket_name, match: str = '') -> None:
         """
-        Initialize processing for a bucket, for the checks set by the scan's do_gaps
-        and do_repeat ( see bucket_scan_plan ).  The bucket's results are replaced, except
-        those of a check this scan doesn't make: a gap scan alone keeps the stored
-        repeated data ( and its checks ), a repeated data check alone the stored gaps.
+        Initialize processing for a bucket, for the checks the scan makes ( see
+        bucket_scan_plan ).  The bucket's results are replaced, except those of a check
+        the scan doesn't make, which are carried over ( with the check's own objects,
+        e.g. the repeated data checks ): a gap scan alone keeps the stored repeated
+        data, a repeated data check alone the stored gaps.
+
+        The bucket's own fields ( its object counts, start time ... ) are its gap
+        scan's: a scan without it leaves them, and only changes its checks' fields.
 
         Args:
             scan (BucketScan): The bucket's scan
@@ -574,49 +471,47 @@ class BucketLifecycleMixin:
         """
         old = self.get_bucket_meta(bucket_name) or {}
         self.upgrade_bucket_meta(old)
-        keep = None
-        if scan.do_gaps and not scan.repeat_on():
-            keep = "repeated_data"
-        elif scan.repeat_on() and not scan.do_gaps:
-            keep = "missing_rados_objects"
-        carried = self.read_kept_results(bucket_name, keep)
-        self.delete_gap_objects([ bucket_name ], keep_checks=keep == "repeated_data")
+        kept = [bc.check for bc in scan.checks.values() if not bc.made]
+        carried = self.read_kept_results(bucket_name, [check.result_key for check in kept])
+        self.delete_gap_objects([ bucket_name ], keep=tuple(kept))
         shardid = self.hash_bucket_name(bucket_name)
         now = round(time.time(), 3)
-        if scan.do_gaps:
+        base = [bc for bc in scan.made_checks() if not bc.check.state_prefix]
+        if base:
             logger.debug("Setting bucket start metadata to sync shard %i", shardid)
             sync_metadata = { "hostname": self.MYHOST, "pid": self.MYPID, "bucket_object_count": scan.bucket_object_count,
                              "bucket_objects_processed": scan.bucket_objects_processed,
-                             "bucket_objects_with_gaps": scan.bucket_objects_with_gaps,
-                             "rados_obj_count": 0, "gap_count": 0, "start_time": now,
-                             "end_time": 0, "match": match }
-            # The repeated data check's state stays: it is kept, or replaced below
-            sync_metadata.update({k: v for k, v in old.items() if k.startswith("repeat_")})
-            sync_metadata.setdefault("repeat_scan_time", 0)   # Never checked for repeated data
+                             "rados_obj_count": 0, "start_time": now }
+            # The other checks' state stays: it is kept, or replaced below
+            for check in self.checks:
+                if check.state_prefix:
+                    sync_metadata.update({k: v for k, v in old.items() if k.startswith(check.state_prefix)})
+                    sync_metadata.setdefault(check.completed_field, 0)   # Never made
         else:
             sync_metadata = dict(old, hostname=self.MYHOST, pid=self.MYPID)
-        if scan.repeat_on():
-            # Its results are being replaced: not checked until this check completes
-            sync_metadata.update({"repeat_scan_time": 0, "repeat_start_time": now, "repeat_error": ""})
+        for bc in scan.made_checks():
+            sync_metadata.update(bc.check.start_state(now, match))
         sync_metadata["meta_version"] = self.META_VERSION
         self.ceph.write_syncpool_omap(f"{self.SYNC_OBJECT_NAME}.{shardid}", bucket_name, json.dumps(sync_metadata))
         if carried:
-            logger.info("Keeping the stored %s of %i S3 object(s) in %s", "gaps" if keep == "missing_rados_objects"
-                        else "repeated data", len(carried), bucket_name)
-            scan.restore_results(bucket_name, carried)
+            logger.info("Keeping the stored %s of %i S3 object(s) in %s",
+                        " and ".join(check.title for check in kept if any(check.result_key in e for e in carried.values())),
+                        len(carried), bucket_name)
+            scan.restore_results(carried)
         self.touch_sync_state(bucket_name,0)
 
-    def read_kept_results(self, bucket_name: str, keep: Optional[str]) -> Dict[str, Dict]:
+    def read_kept_results(self, bucket_name: str, keys: List[str]) -> Dict[str, Dict]:
         """
-        The stored results of a bucket to carry over: each S3 object's entry under
-        keep ( "missing_rados_objects" or "repeated_data" ) and its epoch.
+        The stored results of a bucket to carry over: each S3 object's entries under
+        keys ( the result_key of each check kept ) and its epoch.
         """
-        if keep is None:
+        if not keys:
             return {}
         kept = {}
         for object_name, entry in self.read_gap_results(bucket_name).items():
-            if entry.get(keep):
-                kept[object_name] = {"epoch": entry.get("epoch"), keep: entry[keep]}
+            values = {key: entry[key] for key in keys if entry.get(key)}
+            if values:
+                kept[object_name] = {"epoch": entry.get("epoch"), **values}
         return kept
 
     def end_bucket(self, scan: BucketScan, bucket_name: str, rados_obj_count: int) -> None:
@@ -629,25 +524,26 @@ class BucketLifecycleMixin:
             rados_obj_count (int): Count of RADOS objects processed
         """
         now = round(time.time(),3)
-        update_data = {}
-        if scan.do_gaps:
-            update_data = { "end_time": now, "gap_count": scan.bucket_gap_count,
-                            "bucket_object_count": scan.bucket_object_count, "rados_obj_count": rados_obj_count,
-                            "bucket_objects_processed": scan.bucket_objects_processed,
-                            "bucket_objects_with_gaps": scan.bucket_objects_with_gaps }
-        if scan.repeat_on():
-            update_data.update({ **scan.repeat_stats(), "repeat_scan_time": now, "repeat_match": self.match,
-                                 "repeat_error": "" })
+        update_data = self.scan_fields(scan, rados_obj_count)
+        for bc in scan.made_checks():
+            update_data.update(bc.end_state(now, self.match))
         update_data["meta_version"] = self.META_VERSION
         self.update_bucket(bucket_name, update_data)
         self.touch_sync_state(bucket_name, rados_obj_count)
-        scan.bucket_gap_count = 0
-        scan.reset_repeat_stats()
+        for bc in scan.made_checks():
+            bc.set_counts({})
+
+    def scan_fields(self, scan: BucketScan, rados_obj_count: int) -> Dict:
+        """The bucket's own fields of its sync state at a scan's end: only a gap scan's ( see start_bucket )."""
+        if any(not bc.check.state_prefix for bc in scan.made_checks()):
+            return { "bucket_object_count": scan.bucket_object_count, "rados_obj_count": rados_obj_count,
+                     "bucket_objects_processed": scan.bucket_objects_processed }
+        return {}
 
     def fail_bucket(self, scan: BucketScan, bucket_name: str, rados_obj_count: int, error: str) -> None:
         """
-        Mark a bucket scan as failed.  end_time stays 0, so the bucket is not
-        reported as cleanly scanned and will be rescanned on the next run.
+        Mark a bucket scan as failed.  Each check's completion time is 0, so the
+        bucket is not reported as cleanly scanned and will be rescanned on the next run.
 
         Args:
             scan (BucketScan): The bucket's scan ( or its index shard run's totals )
@@ -658,22 +554,20 @@ class BucketLifecycleMixin:
         logger.error("Scan of bucket %s failed: %s", bucket_name, error)
         self.run_counts["failed"] += 1
         now = round(time.time(),3)
-        update_data = {}
-        if scan.do_gaps:
-            update_data = { "end_time": 0, "failed_time": now, "error": error,
-                            "gap_count": scan.bucket_gap_count,
-                            "bucket_object_count": scan.bucket_object_count, "rados_obj_count": rados_obj_count,
-                            "bucket_objects_processed": scan.bucket_objects_processed,
-                            "bucket_objects_with_gaps": scan.bucket_objects_with_gaps }
-        if scan.repeat_on():
-            # Not checked: due again ( the period is not recorded as checked )
-            update_data.update({ **{k: v for k, v in scan.repeat_stats().items() if k != "repeat_period"},
-                                 "repeat_scan_time": 0, "repeat_failed_time": now, "repeat_error": error })
+        update_data = self.scan_fields(scan, rados_obj_count)
+        for bc in scan.made_checks():
+            update_data.update(bc.fail_state(now, error))
         update_data["meta_version"] = self.META_VERSION
         self.update_bucket(bucket_name, update_data)
         self.touch_sync_state(bucket_name, rados_obj_count)
-        scan.bucket_gap_count = 0
-        scan.reset_repeat_stats()
+        for bc in scan.made_checks():
+            bc.set_counts({})
+
+    def update_scan_rate(self, scan: BucketScan, bucket_name: str, total_time: float, objects_per_sec: float) -> None:
+        """Record a scan's time and rate, as its first check's ( see BucketScan.primary )."""
+        prefix = scan.primary().check.state_prefix
+        self.update_bucket(bucket_name, { f"{prefix}total_time_secs": round(total_time, 3),
+                                          f"{prefix}objects_per_sec": objects_per_sec })
 
     def scan_bucket(self, scan: BucketScan, bucket_name: str) -> None:
         """
@@ -710,9 +604,7 @@ class BucketLifecycleMixin:
             logger.debug("Bucket %s has zero objects.  Skipping.", bucket_name)
             now_time = round(time.time(),3)
             self.output_status(bucket_name, bucket_rados_obj_count, now_time - start_time)
-            prefix = "" if scan.do_gaps else "repeat_"
-            self.update_bucket(bucket_name, { f"{prefix}total_time_secs": round(now_time - start_time,3),
-                                              f"{prefix}objects_per_sec": 0.0 })
+            self.update_scan_rate(scan, bucket_name, now_time - start_time, 0.0)
             self.end_bucket(scan, bucket_name, bucket_rados_obj_count)
             return None
 
@@ -765,9 +657,7 @@ class BucketLifecycleMixin:
         total_time = now_time - start_time
         # Whole-bucket average: RADOS objects submitted over the full scan time (including 'bucket stats').
         objects_per_sec = round(bucket_rados_obj_count / total_time, 1) if total_time > 0 else 0.0
-        prefix = "" if scan.do_gaps else "repeat_"   # A repeated data check alone keeps the gap scan's
-        self.update_bucket(bucket_name, { f"{prefix}total_time_secs": round(total_time,3),
-                                          f"{prefix}objects_per_sec": objects_per_sec })
+        self.update_scan_rate(scan, bucket_name, total_time, objects_per_sec)
         if brl.returncode != 0:
             self.fail_bucket(scan, bucket_name, bucket_rados_obj_count, f"'bucket radoslist' exited with code {brl.returncode}")
         elif malformed_lines:
