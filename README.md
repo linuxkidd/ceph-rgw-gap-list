@@ -10,7 +10,7 @@ The `rgw-gap-list` tool is designed to:
 
 This tool is particularly useful for maintaining data integrity in Ceph RGW systems by detecting missing or inconsistent objects across buckets.
 
-Current version: **7.0** (see the change log at the top of `usr/bin/rgw-gap-list`).
+Current version: **7.0** (see the change log at the top of `src/rgw_gap_list/__init__.py`).
 
 ## Contents
 
@@ -29,6 +29,8 @@ The man page (`man rgw-gap-list`) and `rgw-gap-list --help` describe every optio
 
 ```bash
 # Install (see Installation and configuration)
+lib=$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+sudo rm -rf "$lib/rgw_gap_list" && sudo cp -r src/rgw_gap_list "$lib/"
 sudo install -m 755 usr/bin/rgw-gap-list usr/bin/rgw-gap-verify-versioned.sh /usr/bin/
 sudo install -m 644 etc/systemd/system/rgw-gap-list@.service etc/systemd/system/rgw-gap-list@.timer /etc/systemd/system/
 [ -e /etc/default/rgw-gap-list ] || sudo install -m 644 etc/default/rgw-gap-list /etc/default/

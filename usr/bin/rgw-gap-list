@@ -1,0 +1,20 @@
+#!/usr/bin/python3
+"""
+rgw-gap-list: finds RGW S3 objects with missing RADOS objects ( gaps ) and,
+with --check-repeat, copies damaged by the CopyObject repeated data bug.
+
+The code is the Python package rgw_gap_list, installed in the Python library
+path ( see docs/installation.md ); this is only its command.
+"""
+import sys
+
+try:
+    from rgw_gap_list.cli import main
+except ImportError as e:
+    if getattr(e, "name", None) not in ("rgw_gap_list", "rgw_gap_list.cli"):
+        raise
+    sys.exit(f"rgw-gap-list: the rgw_gap_list Python package is not installed for {sys.executable} "
+             f"( {e} ): see docs/installation.md")
+
+if __name__ == "__main__":
+    sys.exit(main())

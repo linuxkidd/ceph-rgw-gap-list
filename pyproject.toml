@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rgw-gap-list"
+dynamic = ["version"]
+description = "Find Ceph RGW S3 objects with missing RADOS objects, and copies damaged by the CopyObject repeated data bug"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+# Also needs the Ceph 'rados' Python bindings ( python3-rados ), radosgw-admin and,
+# for --per-shard, ceph-dencoder: packaged with Ceph, not installable from PyPI.
+
+[tool.setuptools.dynamic]
+version = { attr = "rgw_gap_list.VERSION" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -733,6 +733,7 @@ class CephGapScanner:
     MYHOST = os.uname().nodename
 
     BUCKET_LIST_COMMAND = ["radosgw-admin", "bucket", "list"]
+    BUCKET_LIST_READ_SIZE = 65536   # Characters read from 'bucket list' at a time
     BUCKET_RADOSLIST_COMMAND = ['radosgw-admin', 'bucket', 'radoslist', b'--rgw-obj-fs=' + RADOSLIST_FS]
     BUCKET_STATS_COMMAND = ['radosgw-admin', 'bucket', 'stats']
     RESULTS_OBJECT_NAME = "results"
@@ -3596,7 +3597,7 @@ class CephGapScanner:
                 if eof:
                     return False
                 try:
-                    chunk = reader.read(65536)
+                    chunk = reader.read(self.BUCKET_LIST_READ_SIZE)
                 except UnicodeDecodeError as e:
                     raise BucketListError(f"'bucket list' output is not valid UTF-8: {e}") from e
                 if not chunk:

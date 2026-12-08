@@ -6,7 +6,7 @@
 
 - Ceph RGW environment with proper access credentials (by default `client.admin`)
 - Python 3 with the Ceph `rados` bindings (e.g. `python3-rados`), and `radosgw-admin` in the `PATH`
-- Scripts (`rgw-gap-list`, and optionally `rgw-gap-verify-versioned.sh`) installed in `/usr/bin/`. **Note:** Ceph's `ceph-common` package ships an older shell script with the same path (`/usr/bin/rgw-gap-list`); installing this tool replaces it, and a `ceph-common` update or reinstall may silently restore the packaged script, so re-check `/usr/bin/rgw-gap-list` after Ceph package updates.
+- The `rgw_gap_list` Python package installed in the system Python's library path, and the commands (`rgw-gap-list`, and optionally `rgw-gap-verify-versioned.sh`) in `/usr/bin/`. `/usr/bin/rgw-gap-list` only runs the package, which other Python code can also import. **Note:** Ceph's `ceph-common` package ships an older shell script with the same path (`/usr/bin/rgw-gap-list`); installing this tool replaces it, and a `ceph-common` update or reinstall may silently restore the packaged script, so re-check `/usr/bin/rgw-gap-list` after Ceph package updates.
 - For `--per-shard`: `ceph-dencoder` in the `PATH` (packaged with Ceph, e.g. in `ceph-base` or `ceph-common`)
 - Systemd service manager
 
@@ -15,6 +15,8 @@
 From a copy of this repository:
 
 ```bash
+lib=$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')   # e.g. /usr/lib/python3.9/site-packages
+sudo rm -rf "$lib/rgw_gap_list" && sudo cp -r src/rgw_gap_list "$lib/"   # Replaces an older copy whole
 sudo install -m 755 usr/bin/rgw-gap-list usr/bin/rgw-gap-verify-versioned.sh /usr/bin/
 sudo install -m 644 usr/man/man1/rgw-gap-list.1 /usr/share/man/man1/
 sudo install -m 644 etc/systemd/system/rgw-gap-list@.service etc/systemd/system/rgw-gap-list@.timer /etc/systemd/system/
@@ -22,6 +24,27 @@ sudo install -m 644 etc/systemd/system/rgw-gap-list@.service etc/systemd/system/
 ```
 
 Install the same version on every host that runs it: see [Scanning](scanning.md#multiple-processes-and-hosts).
+
+Install both the package and `/usr/bin/rgw-gap-list`: the command doesn't run without the package, and says so.
+
+### With pip instead
+
+The repository is also a Python project (`pyproject.toml`), so pip can install the package:
+
+```bash
+sudo /usr/bin/python3 -m pip install .   # then install the other files as above, except the package
+```
+
+pip usually installs into `/usr/local/lib/python3.<n>/site-packages`, which the system Python also searches. Use one method or the other on a host, not both: Python would load one copy and ignore the other. Some distributions (Debian, Ubuntu) refuse a pip install into the system Python unless `--break-system-packages` is given; use the copy above there. The package needs the Ceph `rados` bindings, which come from the Ceph packages, not from PyPI.
+
+### Using the package from other code
+
+```python
+from rgw_gap_list import cli    # the scanner, reports and command line
+rc = cli.main()                 # what /usr/bin/rgw-gap-list runs ( reads sys.argv )
+```
+
+`python3 -m rgw_gap_list` runs the command too.
 
 ## Systemd unit files
 
