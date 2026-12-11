@@ -142,7 +142,10 @@ def iter_radoslist(stream, bucket_marker: str) -> Iterator[Tuple[str, bytes, Opt
             prev_seg, (pe, pp) = run[n - 1][0], run[n - 1][1][path[n - 1]]
             seg, (e, _) = run[n][0], run[n][1][path[n]]
             start = 0 if pe is None else pe + 1
-            if pp > start:
+            # Bare RADOS objects between two records: with unary's -4, no split that has
+            # them scores above the one that doesn't ( and a tie goes to the first, without ),
+            # so they are kept for a change of the scores rather than reached today.
+            if pp > start:  # pragma: no cover
                 for name in split_names(prev_seg[start:pp - 1]):
                     yield "bare", name, None
             yield "object", prev_seg[pp:], seg[:e]
@@ -208,7 +211,7 @@ def iter_radoslist(stream, bucket_marker: str) -> Iterator[Tuple[str, bytes, Opt
                 # The usual case: this segment and the one before split only one way
                 (pe, pp), = prev_choices
                 start = 0 if pe is None else pe + 1
-                if pp > start:
+                if pp > start:  # pragma: no cover  ( as in decide )
                     for name in split_names(prev_seg[start:pp - 1]):
                         yield "bare", name, None
                 yield "object", prev_seg[pp:], piece[:segment_choices[0][0]]

@@ -69,6 +69,9 @@ class ReportMixin:
             if len(bucket_state):
                 print("\nBucket State:")
                 for bucket_name,data in bucket_state.items():
+                    if not isinstance(data, dict):   # Not a state this tool wrote
+                        print(f"  {bucket_name}:: Invalid bucket state: {data!r}")
+                        continue
                     output_line = f"  {bucket_name}:: Object Count: ({data.get('bucket_objects_processed',0)}/{data.get('bucket_object_count',0)}), Rados Count: {data['rados_obj_count']}, "
                     if data.get('end_time',0):
                         dt = datetime.fromtimestamp(data['end_time']).strftime('%Y-%m-%d %H:%M:%S')

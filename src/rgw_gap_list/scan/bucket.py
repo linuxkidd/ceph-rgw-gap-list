@@ -318,10 +318,8 @@ class BucketScan:
         # handed to the checks ( e.g. the repeated data check reads its data ).
         group_lock = threading.Lock()
 
-        def note_size(group: Optional[Dict], rados_object: str, size: Optional[int]) -> bool:
+        def note_size(group: Dict, rados_object: str, size: Optional[int]) -> bool:
             """Record one stat's size ( None: missing or failed ); True if that completed the group."""
-            if group is None:
-                return False
             with group_lock:
                 if size is None:
                     group["incomplete"] = True
@@ -330,7 +328,7 @@ class BucketScan:
                 group["pending"] -= 1
                 return group["pending"] == 0 and group["closed"]
 
-        def make_callback(rados_object: str, user_object: str, group: Optional[Dict], locator: str):
+        def make_callback(rados_object: str, user_object: str, group: Dict, locator: str):
             def on_stat(completion, size, _mtime) -> None:
                 try:
                     if completion.get_return_value() == 0:

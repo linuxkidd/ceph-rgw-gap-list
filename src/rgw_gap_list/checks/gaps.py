@@ -181,11 +181,10 @@ class GapCheck(Check):
             if 0 in results:
                 logger.debug("Found %s", rados_obj)
                 self.found_count += 1
-                if bucket in gap_results and obj_name in gap_results[bucket]:
-                    missing = gap_results[bucket][obj_name][self.result_key]
-                    if rados_obj in missing:
-                        missing.remove(rados_obj)
-                    review.drop(gap_results, bucket, obj_name)
+                # Each listed RADOS object is verified once, and an entry is dropped only once
+                # its list is empty, so the entry and this RADOS object are still there.
+                gap_results[bucket][obj_name][self.result_key].remove(rados_obj)
+                review.drop(gap_results, bucket, obj_name)
             elif len(results) < pool_count or any(r != -errno.ENOENT for r in results):
                 # Not confirmed missing either: leave it listed, but say so.
                 review.verify_errors += 1
@@ -196,12 +195,16 @@ class GapCheck(Check):
             state = {"results": [], "expected": None, "resolved": False}
 
             def finish_if_complete() -> None:
-                # Called with results_lock held: resolve exactly once, when every
-                # submitted stat has reported.
+                # Called with results_lock held, by the last callback or, if every stat has
+                # already reported, by the submitting thread: resolve exactly once, when
+                # every submitted stat has reported.  An error leaves the object listed.
                 if not state["resolved"] and state["expected"] is not None and len(state["results"]) == state["expected"]:
                     state["resolved"] = True
                     try:
                         resolve(bucket, obj_name, rados_obj, state["results"])
+                    except Exception as e:  # pylint: disable=broad-exception-caught  # never raise into librados
+                        review.verify_errors += 1
+                        logger.error("Error verifying %s: %s", rados_obj, e)
                     finally:
                         tracker.release()
 
@@ -212,10 +215,7 @@ class GapCheck(Check):
                     rv = -errno.EIO
                 with results_lock:
                     state["results"].append(rv)
-                    try:
-                        finish_if_complete()
-                    except Exception as e:  # pylint: disable=broad-exception-caught
-                        logger.error("Error verifying %s: %s", rados_obj, e)
+                    finish_if_complete()
 
             tracker.acquire()
             submitted = 0

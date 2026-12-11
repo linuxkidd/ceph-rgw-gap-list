@@ -187,10 +187,8 @@ class SchedulerMixin:
             consumed = 0      # characters consumed before buf[0], for error messages
 
             def fill() -> bool:
-                """Append the next chunk to buf, dropping the consumed prefix.  False at EOF."""
+                """Append the next chunk to buf, dropping the consumed prefix.  False at EOF ( not called again )."""
                 nonlocal buf, pos, eof, consumed
-                if eof:
-                    return False
                 try:
                     chunk = reader.read(self.BUCKET_LIST_READ_SIZE)
                 except UnicodeDecodeError as e:
