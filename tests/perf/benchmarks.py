@@ -148,7 +148,7 @@ def bucket_scan(size: int) -> Dict[str, Dict]:
 
 @benchmark(size=20_000, unit="RADOS objects")
 def stat_throughput(size: int) -> Dict[str, Dict]:
-    """Scan a bucket with stats that take 2 ms, at several --max-inflight limits: how many stats stay in flight."""
+    """Scan a bucket with stats that take 2 ms, at several -i ( --inflight ) limits: how many stats stay in flight."""
     out = {}
     # More objects at the higher limits, so each variant runs about as long ( a short one varies more )
     for inflight, objects in ((16, size), (128, size * 4), (1024, size * 8)):

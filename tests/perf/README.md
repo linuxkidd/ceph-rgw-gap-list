@@ -50,7 +50,7 @@ python3 tests/perf/run.py --fail-over 15    # Status 1 if anything is more than 
 | `radoslist_parse` | 250,000 S3 objects (1,000,000 RADOS objects) | Parsing `bucket radoslist` output with ordinary names |
 | `radoslist_parse_ambiguous` | 20,000 S3 objects | Parsing names that hold a newline and a bucket marker. Each such split is scored, which is the parser's slow path. |
 | `bucket_scan` | 100,000 S3 objects (300,000 RADOS objects, 1% with a gap) | A whole bucket scan with `bucket radoslist`: listing, stats, grouping, the gap check and writing results. Stats complete at once, so this is the scan's own processing cost. |
-| `stat_throughput` | 20,000 to 160,000 RADOS objects | A bucket scan where each stat takes 2 ms, at `--max-inflight` 16, 128 and 1024: how well the scan keeps stats in flight |
+| `stat_throughput` | 20,000 to 160,000 RADOS objects | A bucket scan where each stat takes 2 ms, at `-i` (`--inflight`) 16, 128 and 1024: how well the scan keeps stats in flight |
 | `per_shard_scan` | 20,000 S3 objects in 8 index shards | A `--per-shard` scan: `bi list`, head xattr reads, manifests decoded with `ceph-dencoder`, 4 shards at a time |
 | `gap_list` | 400,000 gaps | `-g`: reading the stored results and printing a line for each |
 | `verify_throughput` | 100,000 gaps | `-x`: stat'ing each gap again, with stats that take 2 ms, half found again |
@@ -59,7 +59,7 @@ Each benchmark builds its data first and times only the operation. Then it check
 
 ### Async throughput: `stat_throughput`
 
-The scan submits each stat with a callback and keeps up to `--max-inflight` of them in flight (see `scan/bucket.py`). In the fake cluster, `stat_latency` makes each stat complete 2 ms after it was submitted. Its callback then runs on one finisher thread, as librados runs callbacks. With a limit of N stats in flight, the best possible rate is N / 2 ms. Each variant reports its rate, that ideal (`ideal_rate`) and the ratio of the two (`efficiency`, in the JSON):
+The scan submits each stat with a callback and keeps up to `-i` (`--inflight`) of them in flight (see `scan/bucket.py`). In the fake cluster, `stat_latency` makes each stat complete 2 ms after it was submitted. Its callback then runs on one finisher thread, as librados runs callbacks. With a limit of N stats in flight, the best possible rate is N / 2 ms. Each variant reports its rate, that ideal (`ideal_rate`) and the ratio of the two (`efficiency`, in the JSON):
 
 - At a low limit, efficiency should be close to 1: the scan keeps every slot busy.
 - At a high limit, the rate levels off where the tool's own processing, on the submitting, finisher and resolver threads, becomes the limit. A change that raises that level makes scans of a fast cluster faster.
