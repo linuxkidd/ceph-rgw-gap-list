@@ -16,7 +16,7 @@ With the `coverage` package installed ( e.g. in a virtual environment ), stateme
     python3 -m coverage run --branch --source=src/rgw_gap_list -m unittest discover -s tests/unit
     python3 -m coverage report --show-missing
 
-The package is covered in full.  Code that can't run today is marked `# pragma: no cover`, with the reason.
+The package is covered in full ( see [COVERAGE.md](COVERAGE.md) ).  Code that can't run today is marked `# pragma: no cover`, with the reason.
 
 ## Fakes
 
