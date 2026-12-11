@@ -247,6 +247,14 @@ LargeCheck.bucket_check_class = LargeBucketCheck
 - **An error in `on_group` is logged** for that S3 object, and the scan goes on.
 - **An error in `on_missing` or `finish` fails the bucket's scan.** The error is logged, the failure is recorded with `fail_state`, and the bucket is due again.
 
+## Testing a check
+
+Test a new check with the unit tests in `tests/unit`, which need no Ceph cluster. Their guide, [Unit tests](../tests/unit/README.md#testing-a-new-check), lists what to test: the options, a scan, a scan that doesn't make the check, a failed scan, `--per-shard` and the reports. It also has tests for the example above. Run the whole suite after adding a check: the tests that list the checks see it too.
+
+```bash
+python3 -m unittest discover -s tests/unit
+```
+
 ## Registering a check from outside the package
 
 A program that runs the tool with a check of its own, without adding a module to the package, can register the check before calling `main`:
