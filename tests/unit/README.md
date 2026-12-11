@@ -3,6 +3,7 @@
 The unit tests check the `rgw_gap_list` package without a Ceph cluster. They need only the Python standard library, on Python 3.9 or later (the oldest Python the tool supports). Fakes stand in for librados and for the commands the tool runs, so every test runs in memory and the whole suite takes a second or two.
 
 - [Running the tests](#running-the-tests)
+- [Property-based tests](#property-based-tests)
 - [Coverage](#coverage)
 - [How the tests are laid out](#how-the-tests-are-laid-out)
 - [The fakes](#the-fakes)
@@ -30,6 +31,30 @@ cd tests/unit
 python3 -m unittest test_shards.RunTest
 python3 -m unittest test_shards.RunTest.test_whole_run
 ```
+
+## Property-based tests
+
+`test_properties.py` checks invariants over generated inputs rather than chosen examples, with the [hypothesis](https://hypothesis.readthedocs.io/) package. The rest of the suite needs only the standard library, so without hypothesis these tests are skipped, and the run prints a notice saying so and how to install it. To run them, install hypothesis (in a virtual environment, for example):
+
+```bash
+python3 -m pip install hypothesis
+python3 -m unittest discover -s tests/unit                       # They run with the rest
+HYPOTHESIS_PROFILE=thorough python3 -m unittest test_properties  # From tests/unit: 2,000 random examples a test
+```
+
+By default each test tries the same 100 examples on every run, so a failure can be repeated, and they add about 6 seconds. The `thorough` profile tries 2,000 random examples a test (about 3 minutes): run it after changing a parser or an encoder. A failure shows the smallest input that hypothesis could find that still fails: add it as an ordinary test in the module's test file, so the suite without hypothesis keeps it fixed too.
+
+| What | Invariant |
+|---|---|
+| `bucket radoslist` parsing | Every byte is accounted for; with no name that can be read two ways, the records are exactly as listed; reads ending anywhere give the same records; any bytes parse without an exception |
+| `iter_json_array`, `bucket list` | The same elements as `json.loads`, however the reads split the text; a truncated array raises |
+| Manifests | The RADOS objects of single-part and multipart manifests match a model of their layout; `seek` agrees with iteration at every offset |
+| Upload parts | The manifest is cut out of any encoded part; a truncated part raises `ValueError` |
+| Names | Index keys and version keys round-trip; heads are recognised and tails are not; head locators |
+| Sizes, text lines | `parse_size` accepts every documented form and refuses the rest cleanly; `text_line` leaves one line |
+| Stored results | However a scan's flushes split results over results objects, they read back whole |
+
+The tests themselves are in `hypothesis_properties.py`, which `test_properties.py` loads only when hypothesis is installed.
 
 ## Coverage
 
@@ -69,6 +94,7 @@ Each module of the package has a test file of its own:
 | `test_reports.py` | `reports/`: `-g` / `-x`, `-r`, `--promexport` |
 | `test_cli.py` | `cli.py` and the commands: options, exit statuses, a scan and each report end to end |
 | `test_perf.py` | `tests/perf`: each benchmark at a tiny size, and the runner's history and comparisons |
+| `test_properties.py` | Property-based tests, with hypothesis (see [Property-based tests](#property-based-tests)) |
 
 And the files the tests share:
 
