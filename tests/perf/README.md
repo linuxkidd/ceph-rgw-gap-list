@@ -64,6 +64,17 @@ The scan submits each stat with a callback and keeps up to `--max-inflight` of t
 - At a low limit, efficiency should be close to 1: the scan keeps every slot busy.
 - At a high limit, the rate levels off where the tool's own processing, on the submitting, finisher and resolver threads, becomes the limit. A change that raises that level makes scans of a fast cluster faster.
 
+**On a host with few CPUs, `stat_throughput` at high in-flight limits (`inflight=1024` and above) mostly measures the fake cluster's own overhead, not how fast the tool stats objects through librados.** In the fake cluster, one Python thread completes every stat and runs its callback, so it competes for Python's interpreter lock with the scan's own threads. librados completes stats in C, outside Python. With few CPUs, that competition can make the rate *fall* as the limit rises. On a 2-CPU host with Python 3.9, `stat_throughput` dropped from 33k stats/s at a limit of 128 to 19k at 1,024. With real stats on a test cluster (Ceph 20.2.2), the same host's scan rate held level instead:
+
+| Stats in flight | Bare librados | The scan (`BucketScan.check_rados_objects`) |
+|---|---|---|
+| 16 | 19.5k/s | 13.6k/s |
+| 128 | 27.4k/s | 17.2k/s |
+| 1,024 | 30.4k/s | 16.7k/s |
+| 15,000 (the default) | 28.7k/s | 15.9k/s |
+
+Those stats took 0.27 ms each (median), mostly answered from the OSDs' metadata cache. So the default `-i 15000` costs nothing on a small host, and the drop the benchmark shows there is not a regression in the tool. Compare `stat_throughput` only with earlier runs on the same machine, as with every benchmark. Don't read its high-limit variants as a guide to choosing `-i`.
+
 ## Reading the results
 
 ```text
