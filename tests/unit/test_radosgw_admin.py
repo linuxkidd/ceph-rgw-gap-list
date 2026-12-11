@@ -46,6 +46,14 @@ class IterJsonArrayTest(unittest.TestCase):
             with self.subTest(read=n):
                 self.assertEqual(self.items(text, n), data)
 
+    def test_numbers_split_across_reads(self):
+        # A number that ends a read may go on in the next: '1' of '10', '1.' of '1.5e3'
+        # ( found by the property-based tests )
+        text = "[10, 1.5e3, -2, 300, true, null]"
+        for n in range(1, len(text) + 1):
+            with self.subTest(read=n):
+                self.assertEqual(self.items(text, n), [10, 1500.0, -2, 300, True, None])
+
     def test_empty_input_yields_nothing(self):
         self.assertEqual(self.items(""), [])
 

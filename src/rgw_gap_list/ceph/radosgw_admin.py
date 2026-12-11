@@ -51,6 +51,9 @@ def iter_json_array(stream) -> Iterator:
                 item, end = decoder.raw_decode(buf, pos)
             except json.JSONDecodeError:
                 break   # Incomplete: read more
+            if chunk and isinstance(item, (int, float)) and not isinstance(item, bool) \
+                    and not buf[end:].strip("0123456789.eE+-"):
+                break   # A number may go on in the next read ( '1' of '10', '1' of '1.5' ): read more first
             yield item
             pos = end
         if not chunk:
