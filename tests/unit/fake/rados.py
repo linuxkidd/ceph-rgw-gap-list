@@ -7,9 +7,15 @@ An object is stored under ( namespace, locator, name ): like RADOS, an object
 written with a locator is only found with that locator.  Faults are injected per
 pool and object name ( Pool.faults ): an exception for synchronous ops, its
 errno for aio_stat.
+
+Cluster.stat_latency simulates a cluster's round trip, for the performance tests
+( tests/perf ): each aio_stat completes that many seconds after it was submitted,
+and its callback runs then, in completion order, on one thread ( as librados runs
+them, on its finisher thread ).
 """
 
 import errno
+import heapq
 import itertools
 import queue
 import random
@@ -102,6 +108,11 @@ class Cluster:
         self.conf = {}                # Rados.conf_get values ( after the conffile )
         self.connect_error = None     # An exception Rados.connect raises
         self.async_callbacks = False  # aio_stat callbacks on other threads, in no particular order
+        self.stat_latency = 0.0       # Seconds from an aio_stat to its callback ( see the module docstring )
+        self._due = []                # ( due time, sequence, callback, args ), a heap
+        self._due_seq = itertools.count()
+        self._due_cond = threading.Condition()
+        self._finisher = None
         self.callback_errors = []     # Exceptions raised by aio callbacks ( librados ignores them )
         self.rados = []               # Rados instances made
         self._dispatch = None
@@ -111,6 +122,9 @@ class Cluster:
         return self.pools.setdefault(name, Pool(name))
 
     def run_callback(self, fn, *args) -> None:
+        if self.stat_latency > 0:
+            self._complete_later(fn, args)
+            return
         if not self.async_callbacks:
             self._call(fn, *args)
             return
@@ -119,6 +133,23 @@ class Cluster:
             for seed in range(4):
                 threading.Thread(target=self._worker, args=(self._dispatch, seed), daemon=True).start()
         self._dispatch.put((fn, args))
+
+    def _complete_later(self, fn, args) -> None:
+        with self._due_cond:
+            heapq.heappush(self._due, (time.monotonic() + self.stat_latency, next(self._due_seq), fn, args))
+            self._due_cond.notify()
+            if self._finisher is None:
+                self._finisher = threading.Thread(target=self._finish, name="fake-finisher", daemon=True)
+                self._finisher.start()
+
+    def _finish(self) -> None:
+        """The finisher thread: run each callback when its stat is due, in order."""
+        while True:
+            with self._due_cond:
+                while not self._due or self._due[0][0] > time.monotonic():
+                    self._due_cond.wait(None if not self._due else self._due[0][0] - time.monotonic())
+                _, _, fn, args = heapq.heappop(self._due)
+            self._call(fn, *args)
 
     def _worker(self, dispatch, seed) -> None:
         rnd = random.Random(seed)

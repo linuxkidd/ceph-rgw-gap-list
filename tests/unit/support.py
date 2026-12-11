@@ -56,14 +56,9 @@ FS = "\xff"   # 'bucket radoslist --rgw-obj-fs' separator, as the fake prints it
 
 def radoslist_output(bucket: str, records) -> bytes:
     """'bucket radoslist --rgw-obj-fs=\\xff' output: records of ( RADOS object, S3 object ), or a bare RADOS object."""
-    out = b""
-    for record in records:
-        if isinstance(record, str):
-            out += record.encode() + b"\n"
-        else:
-            oid, key = record
-            out += oid.encode() + b"\xff" + bucket.encode() + b"\xff" + key.encode() + b"\n"
-    return out
+    sep = b"\xff" + bucket.encode() + b"\xff"
+    return b"".join(record.encode() + b"\n" if isinstance(record, str)
+                    else record[0].encode() + sep + record[1].encode() + b"\n" for record in records)
 
 
 class Commands:

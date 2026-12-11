@@ -11,6 +11,8 @@ The unit tests check the `rgw_gap_list` package without a Ceph cluster. They nee
 - [Rules for new tests](#rules-for-new-tests)
 - [Troubleshooting](#troubleshooting)
 
+For the benchmarks, see [Performance tests](../perf/README.md).
+
 ## Running the tests
 
 From the top of the repository:
@@ -66,6 +68,7 @@ Each module of the package has a test file of its own:
 | `test_repeat_repairer.py` | `checks/repeat/repairer.py`: confirming, finding sources, repairing |
 | `test_reports.py` | `reports/`: `-g` / `-x`, `-r`, `--promexport` |
 | `test_cli.py` | `cli.py` and the commands: options, exit statuses, a scan and each report end to end |
+| `test_perf.py` | `tests/perf`: each benchmark at a tiny size, and the runner's history and comparisons |
 
 And the files the tests share:
 
@@ -85,6 +88,7 @@ And the files the tests share:
 - `cluster.pool(name)` returns a pool, creating it if needed. `pool.put(name, data, ns=..., locator=..., xattrs=..., omap=...)` creates an object, and `pool.get(name, ns=...)` returns it, or `None`.
 - `pool.faults[(op, name)]` makes an operation on one object fail. The value is the exception to raise, or for `aio_stat`, the error number its completion returns.
 - `cluster.async_callbacks = True` runs `aio_stat` callbacks on other threads, in no particular order, as librados does. By default they run at once, on the calling thread. Exceptions raised by callbacks go to `cluster.callback_errors`, because librados ignores them.
+- `cluster.stat_latency = 0.002` makes each `aio_stat` complete that many seconds after it was submitted. Callbacks then run in completion order on one finisher thread, as librados runs them. The performance tests use this.
 
 ### `support.Commands`: the commands the tool runs
 

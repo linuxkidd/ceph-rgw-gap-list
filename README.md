@@ -24,6 +24,7 @@ Current version: **8.0** (see the [change log](CHANGELOG.md)).
 8. [Prometheus exporter](docs/prometheus.md): `--promexport`: each metric and its labels, and how to collect them
 9. [Writing a check](docs/writing-a-check.md): adding a check of your own: how a scan runs it, the rules, and a complete example
 10. [Unit tests](tests/unit/README.md): running the tests and coverage, the fakes, common test patterns, testing a check, and troubleshooting
+11. [Performance tests](tests/perf/README.md): benchmarks of large bucket scans, async stat throughput and the reports, and tracking them over time
 
 The man page (`man rgw-gap-list`) and `rgw-gap-list --help` describe every option.
 
