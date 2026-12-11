@@ -4,7 +4,9 @@
 
 Major versions of `rgw-gap-list`, newest first.
 
-## 8.0
+Each date is the day the version reached the `main` branch. Versions 2 and 3 were developed in [linuxkidd/ceph-misc](https://github.com/linuxkidd/ceph-misc) as `rgw-gap-list.py`, where they were numbered one major version lower (0.9 – 1.1, then 2.x); they're dated from that repository's history. Version 1 is the shell script `src/rgw/rgw-gap-list` in [ceph/ceph](https://github.com/ceph/ceph), dated by the merge of [ceph/ceph#39176](https://github.com/ceph/ceph/pull/39176) into `master`. Version 4 is the first in this repository.
+
+## 8.0 (unreleased)
 
 A modular rewrite: one Python package, in which each check is a module of its own. What a scan finds, what it stores and what the reports show are unchanged.
 
@@ -16,7 +18,7 @@ A modular rewrite: one Python package, in which each check is a module of its ow
 - The change log moved from the top of the script to this file.
 - Includes 7.0.
 
-## 7.0
+## 7.0 (unreleased)
 
 Index shard scans: `--per-shard [MIN_SHARDS]` scans buckets with at
 least MIN_SHARDS ( default 97 ) bucket index shards one index shard
@@ -45,7 +47,7 @@ are still scanned with `bucket radoslist`.  Needs ceph-dencoder.
   scanned failed, even if another process finishes the bucket
 - Includes 6.1, 6.2, 6.2.1 and 6.2.2
 
-## 6.2.2
+## 6.2.2 (2026-12-07)
 
 More object names that `bucket radoslist` output was split wrongly
 for ( see v6.2 ): a name starting with a newline failed the bucket's
@@ -58,13 +60,13 @@ RADOS objects best: a head is named for its S3 object, and an S3
 object's RADOS objects are listed together ( 20.2.1 lists the tails of
 some objects before their head )
 
-## 6.2.1
+## 6.2.1 (2026-12-06)
 
 `-g` and `-x` text output escapes a carriage return or newline in a
 name as `\r` / `\n`, so each entry stays on one line ( `-j` output
 is unchanged: JSON escapes them already ).
 
-## 6.2
+## 6.2 (2026-12-06)
 
 Fixes from testing 6.1:
 
@@ -94,7 +96,7 @@ Fixes from testing 6.1:
   missing default pool is still skipped with a warning ), or the cluster
   can't be reached.  An invalid command line still exits 2
 
-## 6.1
+## 6.1 (2026-12-04)
 
 The gap scan and the repeated data check are scheduled on their own
 ( issue #20: `--check-repeat` skipped buckets gap scanned within the
@@ -112,7 +114,7 @@ its checks ( which a plain rescan used to remove )
   skipped ( recently scanned, or being scanned elsewhere ); `-r` shows
   when each bucket was last checked for repeated data, and a failed check
 
-## 6.0
+## 6.0 (2026-12-03)
 
 Repeated data ( issue #16 ) replaces the data check of 5.7 / 5.8,
 which was based on a misreading of the CopyObject bug.  The damaged
@@ -151,7 +153,7 @@ objects have tails, so `--check-repeat` checks them too.
 - Checks are stored in `repeat-checks.<bucket>`.  Results and checks
   stored by 5.7 / 5.8 are ignored, and removed on the next rescan or `-d`
 
-## 5.8.1
+## 5.8.1 (2026-12-03)
 
 False gap fixes:
 
@@ -170,18 +172,18 @@ False gap fixes:
   object ( `-g` lists versions as `name[instance]` ), and looks up a name
   starting with `_` by its escaped index name
 
-## 5.8
+## 5.8 (2026-12-03)
 
 Checks and RADOS-level repairs built in ( replaced in 6.0 )
 
-## 5.7
+## 5.7 (2026-12-03)
 
 A data check for the CopyObject bug ( replaced in 6.0 ).
 
 - Versioned buckets: an object's OLH is no longer counted as an object
   besides its versions ( `-r` showed e.g. 4/2 objects processed )
 
-## 5.6
+## 5.6 (2026-12-03)
 
 Correctness, coordination and robustness fixes:
 
@@ -221,31 +223,31 @@ Correctness, coordination and robustness fixes:
 - `--promexport`: HELP text for every metric, and
   rgw_gap_scan_active_processes
 
-## 5.3
+## 5.3 (2026-11-04)
 
 Add client name/keyring support
 
-## 5.2
+## 5.2 (2026-11-03)
 
 Added prometheus exporter
 
-## 5
+## 5 (2026-10-02)
 
 Now multi-threaded ( separate submit / process threads )
 
-## 4
+## 4 (2026-10-01)
 
 Now storing results in RADOS
 
-## 3
+## 3 (2026-05-08)
 
 Now using async io
 
-## 2
+## 2 (2026-04-24)
 
 Now in Python, performing RADOS stat on the backing objects
 
-## 1
+## 1 (2021-02-04)
 
 Initial shell script, has performance limitations due to long running
 listing processes.
