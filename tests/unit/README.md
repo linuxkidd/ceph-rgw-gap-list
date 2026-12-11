@@ -9,6 +9,15 @@ One file or one test:
     python3 -m unittest discover -s tests/unit -p test_shards.py
     cd tests/unit && python3 -m unittest test_shards.RunTest.test_whole_run
 
+## Coverage
+
+With the `coverage` package installed ( e.g. in a virtual environment ), statements and branches:
+
+    python3 -m coverage run --branch --source=src/rgw_gap_list -m unittest discover -s tests/unit
+    python3 -m coverage report --show-missing
+
+The package is covered in full.  Code that can't run today is marked `# pragma: no cover`, with the reason.
+
 ## Fakes
 
 - `fake/rados.py`: an in-memory librados ( pools, namespaces, locators, data, xattrs, omap, locks,

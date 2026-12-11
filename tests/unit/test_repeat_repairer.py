@@ -252,6 +252,27 @@ class SourceSearchTest(RepairerTestCase):
         self.assertEqual(rec["source"]["searched"], ["b", "src"])
         self.assertTrue(any("No intact source for s3://b/d in its bucket" in line for line in logs.output))
 
+    def test_no_intact_source_anywhere(self):
+        _, repeated = self.damaged_copy()
+        with self.assertLogs("rgw-gap-list", "WARNING"):
+            rec = self.repairer(source_bucket="src", repair=True).process([("b", "d", repeated)])[0]
+        self.assertEqual(rec["source"], {"status": "NOT FOUND", "searched": ["b", "src"]})
+        self.assertNotIn("repair", rec)   # Nothing to repair from
+
+    def test_each_bucket_listed_once(self):
+        _, first = self.damaged_copy("d1")
+        _, second = self.damaged_copy("d2")
+        self.add_object("b", "src", original(3 * P + 500), first["etag"])
+        records = self.repairer().process([("b", "d1", first), ("b", "d2", second)])
+        self.assertEqual([rec["source"]["status"] for rec in records], ["INTACT", "INTACT"])
+        self.assertEqual(len(self.commands.called("radosgw-admin", "bi", "list")), 1)
+
+    def test_candidate_in_a_bucket_without_stats(self):
+        _, repeated = self.damaged_copy()
+        repairer = self.repairer()
+        self.commands.on("radosgw-admin", "bucket", "stats", "--bucket=b", rc=2)
+        self.assertIsNone(repairer.check_source("b", "src", "", {"etag": repeated["etag"]}))
+
     def test_source_version(self):
         _, repeated = self.damaged_copy()
         self.add_object("b", "s", original(3 * P + 500), repeated["etag"], instance="v9")
@@ -459,6 +480,18 @@ class GuardsTest(RepairerTestCase):
         self.assertEqual(rec["repair"]["source_locator"], f"{M}__src")
         repairer.repair(rec)
         self.assertEqual(rec["repair"]["status"], "REPAIRED")
+
+    def test_failed_repair_not_reported_repaired(self):
+        self.add_object("b", "src", original(3 * P + 500), self.repeated["etag"])
+        repairer = self.repairer(repair=True)
+
+        def fail(rec):
+            rec["repair"].update(status="FAILED", detail="write refused")
+        with mock.patch.object(repairer, "repair", side_effect=fail), \
+                mock.patch("rgw_gap_list.checks.repeat.repairer.logger") as log:
+            rec = repairer.process([("b", "d", self.repeated)])[0]
+        self.assertEqual(rec["repair"]["status"], "FAILED")
+        self.assertFalse(any("Repaired repeated data" in str(call) for call in log.warning.call_args_list))
 
     def test_damaged_head_gone(self):
         self.add_object("b", "src", original(3 * P + 500), self.repeated["etag"])

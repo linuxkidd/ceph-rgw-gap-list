@@ -2,6 +2,7 @@
 
 import errno
 import json
+import threading
 import unittest
 from unittest import mock
 
@@ -35,7 +36,8 @@ class FalseGapSuspectTest(unittest.TestCase):
         self.assertEqual(self.suspect(f"{M}____name", "__name", M), "olh")
 
     def test_ordinary_objects(self):
-        for oid, key in ((f"{M}_obj", "obj"), (f"{M}__shadow_obj.x_1", "obj"), (f"{M}___u", "_u")):
+        for oid, key in ((f"{M}_obj", "obj"), (f"{M}__shadow_obj.x_1", "obj"), (f"{M}___u", "_u"),
+                         (f"{M}___name", "__name")):
             with self.subTest(oid=oid):
                 self.assertIsNone(self.suspect(oid, key, M))
 
@@ -88,6 +90,9 @@ class FalseGapsTest(support.ClusterTestCase):
         self.data.put(f"{M}___name", locator=f"{M}__name", xattrs={"user.rgw.olh.info": b"x"})
         found = self.check.false_gaps("b", [("__name", f"{M}____name")])
         self.assertIn("the OLH of '_name' is", found[("__name", f"{M}____name")])
+
+    def test_not_a_suspect_is_a_gap(self):
+        self.assertEqual(self.check.false_gaps("b", [("obj", f"{M}_obj")]), {})
 
     def test_olh_without_its_xattr_is_a_gap(self):
         self.data.put(f"{M}___name", locator=f"{M}__name")
@@ -235,6 +240,44 @@ class VerifyTest(support.ClusterTestCase):
         self.assertEqual(results, {"b": {"c": {"missing_rados_objects": [f"{M}__multipart_c.2"]}},
                                    "e": {"e": {"missing_rados_objects": [f"{M}_e"]}}})
         self.assertEqual((self.check.found_count, review.verify_errors), (2, 0))
+
+    def test_same_object_listed_twice(self):
+        # Merged from two results objects: each listing is verified, and removed, once
+        self.data.put(f"{M}_a")
+        results = {"b": {"a": {"missing_rados_objects": [f"{M}_a", f"{M}_a"]}}}
+        self.review(results)
+        self.assertEqual((results, self.check.found_count), ({}, 2))
+
+    def test_error_resolving_logged(self):
+        self.data.put(f"{M}_a")
+        results = {"b": {"a": {"missing_rados_objects": [f"{M}_a"]}}}
+        with mock.patch.object(Review, "drop", side_effect=RuntimeError("boom")), \
+                self.assertLogs("rgw-gap-list", "ERROR") as logs:
+            review = self.review(results)
+        self.assertIn(f"Error verifying {M}_a: boom", logs.output[0])
+        self.assertEqual(review.verify_errors, 1)   # Left listed, unverified
+
+    def test_error_resolving_in_a_callback_logged(self):
+        # Every stat reports after submission: the last callback resolves the object
+        self.data.put(f"{M}_a")
+        results = {"b": {"a": {"missing_rados_objects": [f"{M}_a"]}}}
+        real = self.check.scanner.ceph.aio_stat_pool
+        errors = []
+
+        def later(callback):
+            def run(*args):
+                try:
+                    callback(*args)
+                except Exception as e:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+                    errors.append(e)
+            return lambda *args: threading.Timer(0.02, run, args).start()
+        with mock.patch.object(Review, "drop", side_effect=RuntimeError("boom")), \
+                mock.patch.object(self.check.scanner.ceph, "aio_stat_pool",
+                                  lambda obj, idx, callback, locator: real(obj, idx, later(callback), locator)), \
+                self.assertLogs("rgw-gap-list", "ERROR") as logs:
+            review = self.review(results)
+        self.assertIn(f"Error verifying {M}_a: boom", logs.output[0])
+        self.assertEqual((review.verify_errors, errors), (1, []))   # Nothing raised into librados
 
     def test_underscore_head_stat_with_locator(self):
         self.data.put(f"{M}___u", locator=f"{M}__u")

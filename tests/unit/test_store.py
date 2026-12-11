@@ -77,6 +77,20 @@ class DeleteTest(StoreTestCase):
             self.scan.delete_sync_objects()
         self.assertEqual(self.sync_names(), ["results"])
 
+    def test_delete_without_the_primary_sync_object(self):
+        self.ceph.remove_syncpool_object("sync")
+        self.ceph.remove_syncpool_object("sync.0")
+        with self.assertLogs("rgw-gap-list", "CRITICAL"):
+            self.scan.delete_sync_objects()
+        self.assertEqual(self.sync_names(), ["results"])
+
+    def test_delete_with_an_invalid_sync_header(self):
+        self.ceph.write_syncpool_object_data("sync", "garbage")
+        with self.assertLogs("rgw-gap-list", "INFO") as logs:
+            self.scan.delete_sync_objects()
+        self.assertTrue(any("has no valid shard_count, deleting shards up to 2" in line for line in logs.output))
+        self.assertEqual(self.sync_names(), ["results"])
+
     def test_delete_refused_while_others_run(self):
         self.other_process()
         with self.assertLogs("rgw-gap-list", "CRITICAL"), self.assertRaises(SystemExit):
@@ -91,6 +105,13 @@ class DeleteTest(StoreTestCase):
         with self.assertLogs("rgw-gap-list", "CRITICAL"):
             self.scan.delete_gap_objects()
         self.assertEqual(sorted(self.sync_names()), ["other", "sync", "sync.0", "sync.1"])
+
+    def test_delete_all_without_the_results_object(self):
+        self.ceph.remove_syncpool_object("results")
+        self.scan.checks = [GapCheck()]
+        with self.assertLogs("rgw-gap-list", "CRITICAL"):
+            self.scan.delete_gap_objects()
+        self.assertEqual(sorted(self.sync_names()), ["sync", "sync.0", "sync.1"])
 
     def test_delete_one_buckets_results(self):
         self.scan.checks = [GapCheck(), RepeatCheck()]
@@ -178,6 +199,15 @@ class BucketMetaTest(StoreTestCase):
                             for line in logs.output))
         self.assertIsNone(self.sync_object("lock.b"))   # Its lock released
 
+    def test_current_stored_meta_left(self):
+        shard = f"sync.{self.scan.hash_bucket_name('b')}"
+        meta = {"end_time": 100.0, "meta_version": self.scan.META_VERSION}
+        self.ceph.write_syncpool_omap(shard, "b", json.dumps(meta))
+        self.scan.upgrade_stored_meta("b")
+        self.assertEqual(self.omap(shard)["b"], meta)
+        self.assertEqual(self.scan.run_counts["metadata upgraded"], 0)
+        self.assertIsNone(self.sync_object("lock.b"))
+
     def test_upgrade_stored_meta_skips_locked_bucket(self):
         shard = f"sync.{self.scan.hash_bucket_name('b')}"
         self.ceph.write_syncpool_omap(shard, "b", json.dumps({"end_time": 100.0}))
@@ -215,6 +245,14 @@ class ResultsTest(StoreTestCase):
                                   "repeated_data": {"rados_object": "m_o"}}})
         self.assertEqual(self.scan.read_gap_results("b"),
                          {"o": {"epoch": 3, "missing_rados_objects": ["t1", "t2", "t3"],
+                                "repeated_data": {"rados_object": "m_o"}}})
+
+    def test_merge_keeps_a_result_the_later_part_lacks(self):
+        self.write_results("b",
+                           {"o": {"epoch": 1, "missing_rados_objects": ["t1"], "repeated_data": {"rados_object": "m_o"}}},
+                           {"o": {"epoch": 2, "missing_rados_objects": ["t2"]}})
+        self.assertEqual(self.scan.read_gap_results("b"),
+                         {"o": {"epoch": 2, "missing_rados_objects": ["t1", "t2"],
                                 "repeated_data": {"rados_object": "m_o"}}})
 
     def test_entries_without_results_dropped(self):

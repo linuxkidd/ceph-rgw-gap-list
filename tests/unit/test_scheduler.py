@@ -1,6 +1,7 @@
 """rgw_gap_list.scan.scheduler: which buckets are due, the run over them, its summary and exit status."""
 
 import json
+import logging
 import time
 import unittest
 from unittest import mock
@@ -115,6 +116,17 @@ class ProcessBucketTest(SchedulerTestCase):
             self.scan.process_bucket("b")
         self.assertEqual(self.scan.run_counts["skipped: being scanned by another process"], 1)
         self.assertTrue(any("actively being scanned on otherhost (99)" in line for line in logs.output))
+
+    def test_locked_bucket_skipped_quietly(self):
+        # Without INFO logging, who holds the lock isn't looked up
+        self.ceph.lock_syncpool_object("lock.b", self.scan.LOCK_NAME, "gone.1", 120)
+        logger = logging.getLogger("rgw-gap-list")
+        self.addCleanup(logger.setLevel, logger.level)
+        logger.setLevel(logging.WARNING)
+        with mock.patch.object(self.scan, "is_bucket_scanning") as scanning:
+            self.scan.process_bucket("b")
+        scanning.assert_not_called()
+        self.assertEqual(self.scan.run_counts["skipped: being scanned by another process"], 1)
 
     def test_locked_by_a_process_not_listed(self):
         self.ceph.lock_syncpool_object("lock.b", self.scan.LOCK_NAME, "gone.1", 120)

@@ -318,6 +318,14 @@ class ReviewTest(support.ClusterTestCase):
                          ["Verified Repeated data: 2 S3 objects, 2 no longer repeated or present"])
         self.assertEqual(self.check.json_fields(results, review), {"repeated_data_fixed": 2, "repeated_data_count": 2})
 
+    def test_verify_with_repairs_and_nothing_left(self):
+        self.check.repairer = mock.Mock()
+        results = self.stored("gone")
+        self.review(results, True)
+        self.assertEqual(results, {})
+        self.check.repairer.process.assert_not_called()
+        self.assertIsNone(self.sync_object("repeat-checks.b"))
+
     def test_listing_shows_stored_checks(self):
         self.ceph.write_syncpool_omap_multi("repeat-checks.b", {
             "a": {"key": "a", "head_object": f"{M}_a", "status": "CONFIRMED", "checked": 1.0},
@@ -328,6 +336,8 @@ class ReviewTest(support.ClusterTestCase):
         self.assertNotIn("check", results["b"]["b"]["repeated_data"])   # Another head's
         lines = self.check.text_lines("b", "a", results["b"]["a"], Review([], False))
         self.assertEqual(lines[0], f"s3://b/a REPEATED DATA {M}_a {3 * P} period {P}")
+        self.assertEqual(self.check.text_lines("b", "b", results["b"]["b"], Review([], False)),
+                         [f"s3://b/b REPEATED DATA {M}_b {3 * P} period {P}"])   # No check to show
         self.assertRegex(lines[1], r"^  check \d{4}-\d\d-\d\d \d\d:\d\d:\d\d: CONFIRMED$")
         self.assertEqual(self.check.text_lines("b", "x", {}, Review([], False)), [])
 
@@ -379,12 +389,16 @@ class ReportTest(support.ClusterTestCase):
         data = {"repeat_count": 0}
         self.check.report_annotate("b", data)
         self.assertNotIn("repeat_checks", data)
+        data = {"repeat_count": 1}
+        self.check.report_annotate("none-stored", data)
+        self.assertNotIn("repeat_checks", data)
 
     def test_report_found(self):
         self.assertEqual(self.check.report_found({}), "")
         self.assertEqual(self.check.report_found({"repeat_checked": 5, "repeat_count": 2, "repeat_unchecked": 1,
                                                   "repeat_checks": {"ready": 1, "gone": 1}}),
                          ", 2 repeated data (1 gone, 1 ready) of 5 checked (1 unchecked)")
+        self.assertEqual(self.check.report_found({"repeat_checked": 5}), ", 0 repeated data of 5 checked")
 
     def test_report_status(self):
         now = time.time()
@@ -448,6 +462,19 @@ class RepairThreadTest(support.ClusterTestCase):
     def test_finish_without_repairs(self):
         self.check.finish()
         self.check.close()
+
+    def test_finish_with_nothing_queued(self):
+        self.check.repairer = mock.Mock()
+        with self.assertLogs("rgw-gap-list", "WARNING"):
+            self.check.start()
+        with mock.patch("rgw_gap_list.checks.repeat.check.logger") as log:
+            self.check.finish()
+        log.info.assert_not_called()   # Nothing to wait for
+        self.assertIsNone(self.check.repair_thread)
+
+    def test_bucket_check_finish_without_a_checker(self):
+        bucket_check = self.check.bucket_check(None, made=False)
+        self.assertIsNone(bucket_check.finish())
 
 
 if __name__ == "__main__":

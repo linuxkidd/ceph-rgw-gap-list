@@ -92,6 +92,20 @@ class DiscoveryFailureTest(unittest.TestCase):
         """)
         self.assertEqual(names, ["gaps", "repeat", "unit"])
 
+    def test_check_under_two_names_registered_once(self):
+        names = self.discover_with("""
+            from rgw_gap_list.checks.base import Check
+            class UnitCheck(Check):
+                name = "unit"
+                title = "unit"
+                result_key = "unit_result"
+                state_prefix = "unit_"
+                completed_field = "unit_scan_time"
+                match_field = "unit_match"
+            OtherName = UnitCheck
+        """)
+        self.assertEqual(names, ["gaps", "repeat", "unit"])
+
     def test_module_that_fails_to_import(self):
         with self.assertRaisesRegex(CheckError, r"zz_unit_check can't be imported: ZeroDivisionError"):
             self.discover_with("1 / 0\n")
@@ -262,6 +276,8 @@ class BaseClassesTest(unittest.TestCase):
         for method in ("text_lines", "after_lines", "summary_lines", "host_fields", "metrics_lines"):
             self.assertTrue(hasattr(check, method))
         self.assertEqual(check.text_lines("b", "o", {}, None), [])
+        self.assertEqual(check.after_lines(None), [])
+        self.assertEqual(check.summary_lines({}, None), [])
         self.assertEqual(check.json_fields({}, None), {})
         self.assertEqual(check.report_found({}), "")
         self.assertEqual(check.report_status({}, {}), "")

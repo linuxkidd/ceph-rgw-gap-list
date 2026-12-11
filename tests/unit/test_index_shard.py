@@ -2,6 +2,7 @@
 
 import json
 import os
+import queue
 import tempfile
 import threading
 import unittest
@@ -69,6 +70,63 @@ class ManifestIterTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "manifest rule has stripe_max_size 0 at offset 4"):
             ManifestIter(m, M).locations()
 
+    @staticmethod
+    def tails_only(size=10, max_head=0, stripe=4):
+        """An object whose data is all in tails ( head_size 0 )."""
+        return {"obj_size": size, "head_size": 0, "max_head_size": max_head, "prefix": "p",
+                "rules": [{"key": 0, "val": fx.rule(0, stripe=stripe)}], "begin_iter": fx.location(M, "o")}
+
+    def test_data_all_in_tails(self):
+        self.assertEqual(ManifestIter.raw_objects(self.tails_only(), M),
+                         [f"{M}__shadow_p0", f"{M}__shadow_p1", f"{M}__shadow_p2"])
+
+    def test_head_smaller_than_its_maximum(self):
+        # The first stripe, below max_head_size, is the head's, though it holds none of the data
+        self.assertEqual(ManifestIter.raw_objects(self.tails_only(max_head=4), M),
+                         [f"{M}_o", f"{M}__shadow_p1", f"{M}__shadow_p2"])
+
+    def test_head_in_the_first_part(self):
+        m = {"obj_size": 20, "head_size": 4, "max_head_size": 4, "prefix": "p",
+             "rules": [{"key": 0, "val": fx.rule(0, 1, 8, 4)}], "begin_iter": fx.location(M, "o")}
+        self.assertEqual(ManifestIter.raw_objects(m, M), [f"{M}_o", f"{M}__shadow_p.1_1", f"{M}__multipart_p.2",
+                                                          f"{M}__shadow_p.2_1", f"{M}__multipart_p.3"])
+
+    def test_seek_agrees_with_iteration(self):
+        override = fx.multipart("p", 2)
+        override["rules"].append({"key": 6, "val": dict(fx.rule(6, 2, 6), override_prefix="q")})
+        manifests = {"single part": fx.single_part("o", 23, head=8), "multipart": fx.multipart("p", 3),
+                     "multipart stripes": fx.multipart("p", 2, part_size=10), "override prefix": override,
+                     "tails only": self.tails_only(), "small head": self.tails_only(max_head=4),
+                     "head in the first part": {"obj_size": 20, "head_size": 4, "max_head_size": 4, "prefix": "p",
+                                                "rules": [{"key": 0, "val": fx.rule(0, 1, 8, 4)}]}}
+        for name, m in manifests.items():
+            iterator = ManifestIter(m, M)
+            while iterator.ofs != iterator.obj_size:
+                for ofs in range(iterator.ofs, iterator.ofs + iterator.stripe_size):
+                    with self.subTest(manifest=name, ofs=ofs):
+                        sought = ManifestIter(m, M)
+                        sought.seek(ofs)
+                        self.assertEqual(sought.location(), iterator.location())
+                iterator.advance()
+
+    def test_seek_before_the_first_rule(self):
+        m = self.tails_only()
+        m["rules"][0] = {"key": 4, "val": fx.rule(4, stripe=4)}
+        iterator = ManifestIter(m, M)
+        iterator.seek(2)
+        self.assertEqual((iterator.stripe_ofs, iterator.stripe_size), (2, 0))
+
+    def test_without_rules_raises(self):
+        # RGW gives every implicit manifest a rule: without one, its tails can't be named
+        for head in (4, 0):
+            m = {"obj_size": 10, "head_size": head, "max_head_size": head, "prefix": "p", "rules": []}
+            with self.subTest(head=head), self.assertRaisesRegex(ValueError, "no progress"):
+                ManifestIter(m, M).locations()
+
+    def test_zero_stripe_size_without_a_head_raises(self):
+        with self.assertRaisesRegex(ValueError, "stripe_max_size 0 at offset 0"):
+            ManifestIter(self.tails_only(stripe=0), M).locations()
+
     def test_stuck_offset_raises(self):
         m = fx.single_part("o", 10)
         iterator = ManifestIter(m, M)
@@ -86,6 +144,13 @@ class UploadPartTest(unittest.TestCase):
 
     def test_old_part_without_manifest(self):
         self.assertEqual(upload_part_manifest(fx.upload_part(2, None, version=2)), (2, None))
+
+    def test_manifest_overruns_the_entry(self):
+        blob = bytearray(fx.upload_part(1, fx.multipart("p", 1)))
+        pos = 6 + 12 + 4 + 32 + 8   # Header, num and size, the ETag's length and ETag, modified
+        blob[pos + 2:pos + 6] = (len(blob)).to_bytes(4, "little")   # The manifest's length: past the entry's end
+        with self.assertRaisesRegex(ValueError, "manifest overruns it"):
+            upload_part_manifest(bytes(blob))
 
     def test_invalid(self):
         good = fx.upload_part(1, fx.multipart("p", 1))
@@ -118,9 +183,30 @@ class DencoderTest(unittest.TestCase):
         self.assertEqual(results, [{"n": 0}, None, {"n": 2}])
         self.assertEqual(errors, {1: "error: buffer::end_of_buffer"})
 
+    def test_trailing_output_ignored(self):
+        self.commands.on("ceph-dencoder", fn=lambda args: (b'{"n": 0}\n{"n": 1}\n{not json', 0, b""))
+        results, errors = decode_with_dencoder("RGWObjManifest", [b"a", b"b", b"c"], self.tmp)
+        self.assertEqual((results, errors), ([{"n": 0}, {"n": 1}, None], {2: "ceph-dencoder exited with code 0"}))
+
     def test_nothing_to_decode(self):
         self.assertEqual(decode_with_dencoder("RGWObjManifest", [], self.tmp), ([], {}))
         self.assertEqual(self.commands.calls, [])
+
+
+class FullOnce:
+    """A queue that is full the first time something is put on it."""
+
+    def __init__(self):
+        self.items, self.full = [], True
+
+    def put(self, item, timeout=None):
+        if self.full:
+            self.full = False
+            raise queue.Full
+        self.items.append(item)
+
+    def get_nowait(self):
+        raise queue.Empty
 
 
 class ListerTestCase(fx.IndexMixin, support.ClusterTestCase):
@@ -291,6 +377,45 @@ class ItemsTest(ListerTestCase):
             self.assertEqual(lister.upload_parts("up.2~x.meta", self.tmp()), [])
         self.assertIn("decoding the manifest of part.00000001", lister.errors[0])
         self.assertIn("listing the RADOS objects of part.00000002", lister.errors[1])
+
+    def test_parts_without_manifests_skipped(self):
+        meta = f"{M}__multipart_up.2~x.meta"
+        self.data.put(meta, omap={"part.00000001": fx.upload_part(1, fx.multipart("up.2~x", 1, part_size=8)),
+                                  "part.00000002": fx.upload_part(2, None, version=2)})
+        lister = self.lister()
+        self.assertEqual(lister.upload_parts("up.2~x.meta", self.tmp()),
+                         [(f"{M}__shadow_up.2~x.1_1", "up.2~x.1", False, "", False)])
+        self.assertEqual(lister.errors, [])
+
+    def test_close_errors_ignored(self):
+        lister = self.lister()
+        broken = mock.Mock()
+        broken.close.side_effect = rados.Error("x")
+        lister.opened = [broken, mock.Mock()]
+        lister.close()
+        self.assertEqual(lister.opened, [])
+
+    def test_put_waits_for_room(self):
+        out = FullOnce()
+        self.lister().put(out, ["batch"])
+        self.assertEqual(out.items, [["batch"]])
+
+    def test_end_of_listing_waits_for_room(self):
+        lister = self.lister()
+        out = FullOnce()
+        with mock.patch.object(lister, "list_entries"):
+            lister.produce(out)
+        self.assertFalse(lister.abandoned.is_set())
+        self.assertEqual(out.items, [None])
+
+    def test_end_of_listing_put_when_the_caller_left(self):
+        lister = self.lister()
+        out = FullOnce()
+        lister.stop.set()
+        with mock.patch.object(lister, "list_entries"):
+            lister.produce(out)
+        self.assertTrue(lister.abandoned.is_set())
+        self.assertEqual(out.items, [None])
 
     def test_upload_parts_read_error(self):
         meta = f"{M}__multipart_up.2~x.meta"

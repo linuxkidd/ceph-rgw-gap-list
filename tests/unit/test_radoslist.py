@@ -135,5 +135,13 @@ class RadoslistEdgeTest(unittest.TestCase):
                                        ("bare", f"{M}__multipart_up.2", None)])
 
 
+class FirstNameWithoutAMarkerTest(unittest.TestCase):
+    def test_split_still_chosen(self):
+        # The first RADOS object fits no name ( it has no bucket marker ): the next decides the split
+        data = (b"junk" + radoslist.RADOSLIST_FS + B.encode() + radoslist.RADOSLIST_FS + f"a\n{M}_x\n{M}_y".encode()
+                + radoslist.RADOSLIST_FS + B.encode() + radoslist.RADOSLIST_FS + b"y\n")
+        self.assertEqual(parse(data), [("object", "junk", f"a\n{M}_x"), ("object", f"{M}_y", "y")])
+
+
 if __name__ == "__main__":
     unittest.main()

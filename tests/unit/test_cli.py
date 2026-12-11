@@ -3,11 +3,13 @@
 import io
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from unittest import mock
 
 import support  # noqa: I100  ( first: the module path )
@@ -234,6 +236,17 @@ class CommandsTest(unittest.TestCase):
         proc = self.run_command(["-S", script, "--help"], [support.FAKE])
         self.assertEqual(proc.returncode, 1)
         self.assertIn("the rgw_gap_list Python package is not installed", proc.stderr)
+
+    def test_entry_points_in_process(self):
+        # As the commands above, but measured by coverage: -m rgw_gap_list, and cli.py run as a script
+        for module in ("rgw_gap_list", "rgw_gap_list.cli"):
+            with self.subTest(module=module), mock.patch.object(sys, "argv", ["rgw-gap-list", "--help"]), \
+                    mock.patch("sys.stdout", io.StringIO()) as out, warnings.catch_warnings(), \
+                    self.assertRaises(SystemExit) as exit_:
+                warnings.simplefilter("ignore", RuntimeWarning)   # cli is already imported
+                runpy.run_module(module, run_name="__main__")
+            self.assertEqual(exit_.exception.code, 0)
+            self.assertIn("--per-shard", out.getvalue())
 
     def test_version(self):
         import rgw_gap_list

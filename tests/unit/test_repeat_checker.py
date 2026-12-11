@@ -98,9 +98,9 @@ class CheckDataTest(DataTestCase):
         self.put_object("small", damaged(P))
         self.put_object("differs", source(3 * P))
         self.put_object("zeros", b"\0" * (3 * P))                 # Repeats, matches its ETag
-        late = bytearray(damaged(3 * P))
+        late = bytearray(damaged(RepeatChecker.SAMPLE + 3 * P))
         late[-1] ^= 1
-        self.put_object("late", bytes(late), etag="0" * 32)       # Same sample, differs later
+        self.put_object("late", bytes(late), etag="0" * 32)       # Same sample, differs past it
         for head, detail in (("small", "not larger than the period"), ("differs", "does not repeat"),
                              ("zeros", "matches its ETag"), ("late", "does not repeat")):
             with self.subTest(head=head):

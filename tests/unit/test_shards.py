@@ -1,6 +1,7 @@
 """rgw_gap_list.scan.shards: index shard runs ( --per-shard ), shared by processes."""
 
 import json
+import threading
 import time
 import unittest
 from unittest import mock
@@ -136,6 +137,13 @@ class RunTest(ShardTestCase):
         self.assertEqual(self.shard_calls(), list(range(12)))
         self.assertGreater(self.scan.get_bucket_meta("b")["end_time"], 0)
         self.assertEqual(self.scan.get_bucket_meta("b")["rados_obj_count"], 36)
+
+    def test_nothing_to_join(self):
+        self.add_sharded_bucket()
+        with mock.patch.object(self.scan, "join_shard_run", return_value=None):
+            self.scan.process_bucket("b")
+        self.assertEqual(self.shard_calls(), [])
+        self.assertEqual(self.sync_names("lock"), [])
 
     def test_stopping_process(self):
         self.add_sharded_bucket()
@@ -347,7 +355,6 @@ class RunChangesTest(ShardTestCase):
         self.assertEqual(self.run_state()[1][2]["attempts"], 2)
 
     def test_shard_thread_error_logged(self):
-        import threading
         slots = threading.BoundedSemaphore(1)
         slots.acquire()
         with mock.patch.object(self.scan, "scan_index_shard", side_effect=RuntimeError("x")), \
@@ -364,6 +371,37 @@ class RunChangesTest(ShardTestCase):
             real_sleep(0)
         with mock.patch("time.sleep", release), self.scan.run_lock("b"):
             self.assertIn("lock-shard.b:run", self.scan.held_locks)
+
+    def test_every_shard_already_done(self):
+        for n in range(3):
+            self.scan.write_shard_state("b", self.run["run_id"], n, {"state": "done"})
+        with self.assertLogs("rgw-gap-list", "INFO") as logs:
+            self.scan.scan_index_shards(self.run_scan, "b", self.run)
+        self.assertIn("b: 0 of 3 index shards to scan", logs.output[0])
+        self.assertEqual(self.shard_calls(), [])
+
+    def test_error_taking_a_shard_frees_its_slot(self):
+        made, real = [], threading.BoundedSemaphore
+
+        def semaphore(value):
+            made.append(real(value))
+            return made[-1]
+        with mock.patch.object(self.scan, "acquire_lock", side_effect=RuntimeError("down")), \
+                mock.patch("threading.BoundedSemaphore", semaphore), self.assertRaisesRegex(RuntimeError, "down"):
+            self.scan.scan_index_shards(self.run_scan, "b", self.run)
+        self.assertTrue(made[0].acquire(blocking=False))   # Its one slot ( shard_jobs 1 ) is free again
+
+    def test_missing_earlier_results_objects_skipped(self):
+        run_id = self.run["run_id"]
+        self.ceph.write_syncpool_object_data(self.scan.shard_results_object("b", run_id, 2, 2), "{}")
+        self.scan.delete_shard_results("b", run_id, 2, 2)   # .1 is missing, .2 isn't
+        self.assertEqual(self.sync_names(f"results.b:{run_id}/"), [])
+
+    def test_finish_of_a_replaced_run_left(self):
+        self.replace_run()
+        self.scan.finish_shard_run(self.run_scan, "b", self.run)
+        self.assertEqual(self.run_state()[0]["run_id"], "newer")
+        self.assertEqual(self.scan.get_bucket_meta("b")["end_time"], 0)
 
     def test_empty_bucket_run(self):
         self.add_sharded_bucket(name="e", shards=[[], []])

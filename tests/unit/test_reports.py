@@ -3,9 +3,11 @@
 import json
 import time
 import unittest
+from unittest import mock
 
 import support  # noqa: I100  ( first: the module path )
 from support import capture_stdout
+from rgw_gap_list.checks.gaps import GapCheck
 from rgw_gap_list.reports.gap_list import Review
 from rgw_gap_list.reports.report import ReportMixin
 
@@ -92,6 +94,11 @@ class GapListTest(ReportsTestCase):
             out = self.run_report("generate_gap_list", verify=True)
         self.assertIn("WARNING: 1 rados object(s) could not be verified and are still listed.", out)
 
+    def test_checks_after_lines_printed(self):
+        with mock.patch.object(GapCheck, "after_lines", return_value=["after the objects"]):
+            out = self.run_report("generate_gap_list")
+        self.assertEqual(out.splitlines()[4:6], ["after the objects", "Missing 4 rados objects"])
+
     def test_active_processes_warned(self):
         self.ceph.write_syncpool_omap("sync", "other.1", json.dumps({"epoch": time.time(), "current_bucket": "x"}))
         out = self.run_report("generate_gap_list")
@@ -136,6 +143,20 @@ class ReportTest(ReportsTestCase):
                               r"00:00:05\.000 \(2\.0 obj/s\), found 1 S3 / 2 rados gaps \(prefix: 'p/'\)\.")
         self.assertIn("(FAILED: boom)", out)
         self.assertIn("(active on host host.example.com (pid: 77))", out)
+
+    def test_running_host_before_its_counts(self):
+        self.ceph.write_syncpool_omap("sync", "h.1", json.dumps({
+            "epoch": time.time(), "current_bucket": "b", "bucket_object_count": 0, "rados_obj_count": 0,
+            "queue_size": 0, "bucket_counter": 1, "gap_count": 0}))
+        out = self.run_report("generate_report")
+        self.assertIn("User Objects: 0/0 (0.0%)", out)
+
+    def test_bucket_states_without_times_or_meta(self):
+        self.set_meta("waiting", rados_obj_count=0)
+        self.ceph.write_syncpool_omap("sync.0", "odd", json.dumps("not a state"))
+        out = self.run_report("generate_report")
+        self.assertIn("  waiting:: Object Count: (0/0), Rados Count: 0, \n", out)
+        self.assertIn("  odd:: Invalid bucket state: 'not a state'\n", out)
 
     def test_index_shard_progress(self):
         now = time.time()

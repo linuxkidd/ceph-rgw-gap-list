@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import support  # noqa: I100  ( first: the module path )
 import rados  # noqa: E402  ( the fake )
@@ -79,6 +80,14 @@ class ConnectTest(unittest.TestCase):
                 pass
 
 
+    def test_close_errors_ignored(self):
+        with mock.patch.object(rados.Ioctx, "close", side_effect=rados.Error("x")), \
+                mock.patch.object(rados.Rados, "shutdown", side_effect=rados.Error("y")), \
+                self.assertLogs("rgw-gap-list", "INFO") as logs:
+            with connection():
+                pass
+        self.assertIn("Connection to the Ceph cluster closed.", logs.output[-1])
+
 class KeyringTest(unittest.TestCase):
     """check_keyring: fail fast, rather than let librados retry for 300s."""
 
@@ -145,6 +154,17 @@ class KeyringTest(unittest.TestCase):
         self.assert_connects()
 
 
+    def test_unreadable_conf_option(self):
+        # An option librados can't give is read as unset: here, no cephx
+        with mock.patch.object(rados.Rados, "conf_get", side_effect=rados.Error("x")):
+            self.assert_connects()
+
+    def test_unreadable_keyring(self):
+        directory = os.path.join(self.tmp.name, "a-directory")
+        os.mkdir(directory)
+        self.cluster.conf["keyring"] = directory
+        self.assert_exits(rf"{directory} \( not readable: Is a directory \)")
+
 class DataPoolTest(support.ClusterTestCase):
     pools = (DATA_POOL, NONEC_POOL)
 
@@ -166,6 +186,10 @@ class DataPoolTest(support.ClusterTestCase):
         self.data.put("m___obj", locator="m__obj")
         self.assertEqual(self.stat_rvs(self.ceph.async_stat_datapool_object("m___obj", 0)), [-errno.ENOENT])
         self.assertEqual(self.stat_rvs(self.ceph.async_stat_datapool_object("m___obj", 0, "m__obj")), [0])
+
+    def test_async_stat_later_pools_of_one(self):
+        self.ceph.pool_ioctl = self.ceph.pool_ioctl[:1]
+        self.assertEqual(self.ceph.async_stat_datapool_object("obj", 1), [])
 
     def test_async_stat_needs_a_connection(self):
         self.ceph.cluster = None
@@ -225,6 +249,11 @@ class SyncPoolTest(support.ClusterTestCase):
         self.ceph.remove_syncpool_object("obj")
         self.assertFalse(self.ceph.stat_syncpool_object("obj"))
         self.ceph.remove_syncpool_object("obj")   # Already gone: fine
+
+    def test_omap_read_setup_failure_exits(self):
+        with mock.patch.object(rados.Ioctx, "get_omap_vals", return_value=(None, -5)), \
+                self.assertLogs("rgw-gap-list", "CRITICAL"), self.assertRaises(SystemExit):
+            self.ceph.read_syncpool_omap_vals("o")
 
     def test_read_missing_raises(self):
         with self.assertRaises(rados.ObjectNotFound):
