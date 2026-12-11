@@ -107,6 +107,8 @@ class ManifestIter:
                 self.stripe_size = min(self.stripe_size, int(rule["part_size"]))
             return
         rule = self.rules[self.ri][1]
+        if int(rule["stripe_max_size"]) <= 0:   # A corrupt manifest: its stripes would never advance the offset
+            raise ValueError(f"manifest rule has stripe_max_size {rule['stripe_max_size']} at offset {self.ofs}")
         self.stripe_ofs += int(rule["stripe_max_size"])
         self.cur_stripe += 1
         if int(rule["part_size"]) > 0:

@@ -172,10 +172,9 @@ class BucketScan:
             results_data = json.dumps(self.results)   # Serialized once for the size, the write and any error dump
             results_object = self.results_object_name(self.results_obj_count)
             logger.info("Writing result object %s of %i bytes", results_object, len(results_data))
-            if not self.ceph.stat_syncpool_object(results_object):
-                self.ceph.write_syncpool_object_data(results_object,"")
-
             try:
+                if not self.ceph.stat_syncpool_object(results_object):
+                    self.ceph.write_syncpool_object_data(results_object,"")
                 self.ceph.write_syncpool_object_data(results_object,results_data)
             except Exception as e:  # pylint: disable=broad-exception-caught  # any failure: dump results to the log
                 logger.error("Failed to write results to %s: %s", results_object, e)
